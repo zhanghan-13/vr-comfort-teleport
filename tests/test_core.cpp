@@ -5,9 +5,9 @@
 #include <limits>
 #include <vector>
 
-#include "../common/arm64_hook.h"
-#include "../common/input_gate.h"
-#include "../common/teleport_math.h"
+#include "../quest-common/arm64_hook.h"
+#include "../quest-common/input_gate.h"
+#include "../quest-common/teleport_math.h"
 
 using namespace comfort;
 

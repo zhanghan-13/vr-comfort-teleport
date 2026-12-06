@@ -1,79 +1,82 @@
-# Quest 3 Comfort Teleport Mods（《蝙蝠侠：阿卡姆之影》 & 《阿斯加德之怒 2》）
+# VR Comfort Teleport
 
-为 Meta Quest 3（Horizon OS / Android 14）上两款不支持原生瞬移的重度动作 VR 大作开发的原生 ARM64 瞬移与强制瞬转视角模组：
-- **《蝙蝠侠：阿卡姆之影》（`com.camouflaj.manta`，v1.4.1-350961，Unity 2022.3.45f1 IL2CPP）**
-- **《阿斯加德之怒 2》（`com.Sanzaru.Wrath2`，v12.1.1689309，Unreal Engine 4.27.2）**
+一套面向**不支持原生瞬移**的重度动作 VR 游戏的**舒适瞬移 + 强制瞬转视角（防 3D 眩晕）**模组集合，统一提供一致的左手摇杆瞬移手感、楼梯/梯子/攀爬墙一键登顶与防误触保护。
 
-操作逻辑与《Blade & Sorcery》的 `ComfortTeleport` 保持一致，专注防 3D 眩晕。
+> **免责声明**：本仓库及 Releases 仅发布开源模组源码与模组自身二进制文件（`.dll` / `.so`），**不包含任何游戏原版 APK、OBB 或资产**，完全依赖玩家自行拥有的正版游戏，不做任何正版校验或权限绕过。
 
 ---
 
-## 一、核心功能与操作方式
+## 一、支持的游戏与快速下载
 
-### 1. 左摇杆瞬移（默认自动开启）
-- **左摇杆向前推住**：左手手柄作为激光/弧线指向，出现立体 3D 抛物线与落点圆环。
-  - **绿色**：可安全落脚（地面、楼梯、斜坡、高台或攀爬顶面）。
-  - **红色**：不可落脚（超出距离、无支撑或头顶空间不足）。
-- **松开左摇杆回中**：**立即瞬移**，无平滑滑动过程，保持当前面朝方向，并给左手手柄短促震动提示。
-- **瞄准时向后拉左摇杆**：取消本次瞄准，不传送。
-- **防误触与防晕**：瞬移模式下自动屏蔽左摇杆的平滑移动与冲刺；不足 0.08 秒的轻碰不会触发；菜单/过场动画/死亡状态自动停用并要求摇杆回中。
+**普通玩家无需克隆本仓库，也无需安装编译工具**——直接前往 **[GitHub Releases](https://github.com/zhanghan-13/vr-comfort-teleport/releases)** 下载对应游戏的独立压缩包即可：
 
-### 2. 楼梯、梯子、攀爬墙一键登顶 & 家具防误跳（v1.3 升级）
-- **楼梯与斜坡一键上顶**：无论楼梯是离散台阶还是平滑斜坡碰撞体，只要把左摇杆瞄准楼梯的任意台阶或立面（即使斜着瞄准），算法会自动沿楼梯中轴一路向上寻路直到顶部平地（支持最高 **+12 米** 爬升、**15 米** 水平距离），并画出纤细清透的绿色立体弧线（`0.90cm` 线宽 + 同心双圆环 + 登顶竖标，在 `UWorld::LineBatcher` 逐帧自动清空零重影），**松手一次瞬移直接到楼梯顶**；折返楼梯会自动停在中间平台，缓坡地形（<15° 沙丘/小坡）不会被误拉走。
-- **低头瞄准家具/吧台防误跳**：向下瞄准酒馆吧台、桌面等 0.6–1.4m 高障碍物时自动拦截不误跳上桌；只有主动平视/抬头瞄准，或遇到连续多级楼梯时才触发登顶。
-- **高梯子 / 攀爬墙一键直达顶端**：瞄准梯子、攀爬墙或高台侧面时，先向上探测墙前竖井净空（**防止室内穿透天花板误传到屋顶**），再自顶向下搜索最高 **+12 米**（下降支持 **-12 米**）的可站立顶部平台，一次瞬移直接站到梯子/墙顶。若角色已经抓着梯子/墙壁，往前上方推左摇杆同样直接定位顶部平台，并在瞬移前自动干净松手（蝙蝠侠调用 `ClimbMovement.EndHold` 切回 `StandardMovement`，阿斯加德之怒 2 调用 `ClimbEnd` + `SetMoveMode(Navmesh)`）。
-- **全场景特殊状态安全边界**：
-  - **《阿斯加德之怒 2》**：完整覆盖全部 **15 种 `EMoveMode`**（含坐骑联动传送、巨神形态/剧情动画/教程锁 `MM_None` 自动退让、沙漠流沙 `MM_Quicksand` 调用 `ExitHazard` 脱困、滑沙/荡绳/攀爬/悬空一键脱困，以及左/右手惯用手自动适配）。
-  - **《蝙蝠侠：阿卡姆之影》**：完整覆盖 `BatPawn` / `BrucePawn` / `MatchesPawn` 三形态与全部 **25 种 `GamePawnMovement`**（战斗连击、钩爪、滑翔、坐姿剧情、倒挂石像鬼自动退让不打断；蹲伏通风管道随实际眼高自动放行）。
-
-### 3. 三种模式快速切换（双击左摇杆按下 `L3`）
-在 0.45 秒内**连续按下两次左摇杆（L3）**即可循环切换模式（左手不同力度震动反馈）：
-1. **普通舒适瞬移（默认，绿色弧线）**：抛物线 + 楼梯/攀爬高台顶面辅助 + 头部空间检查。
-2. **自由瞬移（青蓝色直线激光，默认 20 米）**：取消坡度、地面与高差限制，用于穿通风管道、绳索/跑酷墙、特殊解谜或跨大沟壑。
-3. **原生平滑移动**：临时把左摇杆交还给游戏本身（以防个别剧情机关必须平滑触发）；再次双击 L3 立刻切回舒适瞬移。
-
-### 4. 强制瞬转视角（Snap Turn，无平滑旋转）
-- 两款游戏虽然原生都有瞬转选项，但默认或部分动作下可能为平滑/过渡旋转：
-  - **《蝙蝠侠：阿卡姆之影》**：原生 `TurnMethod` 有 `Snap / Step / Smooth` 三档，模组强制锁定为瞬时 `Snap`（屏蔽 `Step` 和 `Smooth` 过渡），并清零闪避动作中的平滑转向时长；转向角度沿用你在游戏内设置的 30°/45°/60°/90°。
-  - **《阿斯加德之怒 2》**：每帧强制锁定 `SnapTurnEnabled = true`（若角度未设置则默认 45°），确保右摇杆始终为单帧瞬转，绝不平滑转视角。
+| 游戏 | 平台与实测版本 | 模组版本 | Release 下载包 | 安装方式 | 详细说明 |
+| --- | --- | --- | --- | --- | --- |
+| **《剑与魔法》**<br>*Blade & Sorcery* | Steam PCVR<br>`1.3.2` (Unity C#) | `v0.3.0` | `ComfortTeleport-BladeAndSorcery-v0.3.0.zip` | 解压后将 `ComfortTeleport/` 放入游戏 `Mods/` 目录即可 | [查看文档](games/blade-and-sorcery/README.md) |
+| **《蝙蝠侠：阿卡姆之影》**<br>*Batman: Arkham Shadow* | Meta Quest 3<br>`v1.4.1-350961` (Unity IL2CPP) | `v1.3` | `ComfortTeleport-Quest3-Batman-v1.3.zip` | USB 连接 Quest 3，解压后运行 `install.ps1` 一键自动打补丁安装（自动保 OBB 与存档） | [查看文档](games/batman-arkham-shadow/README.md) |
+| **《阿斯加德之怒 2》**<br>*Asgard's Wrath 2* | Meta Quest 3<br>`v12.1.1689309` (UE 4.27.2) | `v1.3` | `ComfortTeleport-Quest3-Wrath2-v1.3.zip` | USB 连接 Quest 3，解压后运行 `install.ps1` 一键自动打补丁安装（自动保 OBB 与存档） | [查看文档](games/asgards-wrath-2/README.md) |
 
 ---
 
-## 二、首次在 Quest 3 上启动注意
+## 二、普通玩家如何安装使用
 
-1. 由于模组修改并重新签名了 APK，首次在头显里打开游戏时，Meta Horizon OS 会弹出**“非官方应用 / 恢复应用（Unofficial App / Restore）”**提示窗。
-2. 请务必点击 **「打开应用 / Open App」**（**不要**点击“恢复应用”，否则系统会把模组覆盖回商店原版）。
-3. 模组不包含任何权限/正版校验绕过，完全依赖你 Meta 账号本身对这两款游戏的正版所有权。
+### 1. 《剑与魔法》（Blade & Sorcery，PCVR）
+1. 在 [Releases](https://github.com/zhanghan-13/vr-comfort-teleport/releases) 下载 `ComfortTeleport-BladeAndSorcery-v0.3.0.zip` 并解压。
+2. 将解压出的 `ComfortTeleport` 文件夹复制到游戏安装目录下的：
+   ```text
+   <Blade & Sorcery 安装目录>\BladeAndSorcery_Data\StreamingAssets\Mods\ComfortTeleport
+   ```
+   （如使用脚本，也可在解压目录运行 `.\install.ps1` 自动探测 Steam 路径安装。）
+3. 启动游戏即自动生效，可在游戏内 **Mod Options → Comfort Teleport** 切换模式与游泳选项。
+
+### 2. Meta Quest 3 游戏（《蝙蝠侠：阿卡姆之影》 / 《阿斯加德之怒 2》）
+由于 Quest 3 游戏本体是签名 APK，不能直接放 Mod 文件夹，Release 压缩包已内置**编译好的 `.so` 模组与一键安装器**（无需下载 Android NDK 或编译 C++）：
+
+**准备工作**（仅首次）：
+- Quest 3 已开启开发者模式、已从官方商店安装正版游戏，并用 USB 连接电脑；
+- 电脑上已有 Python 3、ADB（Android Platform-Tools）、Android SDK Build-Tools（`zipalign` / `apksigner`）与 Java（JDK / Android Studio JBR）。
+
+**安装步骤**：
+1. 在 [Releases](https://github.com/zhanghan-13/vr-comfort-teleport/releases) 下载对应游戏的压缩包并解压（例如 `ComfortTeleport-Quest3-Batman-v1.3.zip`）。
+2. 双击解压目录里的 **`install.bat`**（或在 PowerShell 运行 `powershell -ExecutionPolicy Bypass -File .\install.ps1`）。
+   脚本会自动完成：**拉取并备份你头显里的原版 `base.apk` → 本地提取原版引导库并打入模组 → 自动生成本地签名密钥并签名 → 完整保留 18GB/32GB OBB 与存档并安装**。
+3. 首次在 Quest 3 里打开游戏时，系统会弹出 **“非官方应用 / 恢复应用（Unofficial App / Restore）”** 提示窗，请点击 **「打开应用 / Open App」**（**不要**点“恢复应用”）。
+4. 随时想还原官方商店原版：双击 **`restore.bat`**（或运行 `.\restore.ps1`）即可一键无损还原。
 
 ---
 
-## 三、可选参数微调（无需重装 APK）
+## 三、统一操作与防晕特性
 
-可在头显对应目录放置纯文本配置文件 `comfort_teleport.ini`（下次启动生效）：
-- 蝙蝠侠：`/sdcard/Android/data/com.camouflaj.manta/files/comfort_teleport.ini`
-- 阿斯加德之怒 2：`/sdcard/Android/data/com.Sanzaru.Wrath2/files/comfort_teleport.ini`
+- **左摇杆向前推住**：左手手柄指向目标位置，显示 3D 抛物线与落点圆环（**绿色**可落脚，**红色**不可落脚）。
+- **松开左摇杆回中**：立即瞬移并保留朝向，无平滑滑动过程，伴随短促手柄震动。
+- **瞄准时向后拉左摇杆**：取消本次瞬移；极短误碰自动忽略。
+- **楼梯 / 梯子 / 攀爬墙一键登顶**：
+  - 瞄准楼梯、陡坡、梯子或攀爬墙，自动沿中轴或竖井搜索顶面，**一次瞬移直接站到顶部**（Quest 3 版支持最高 +12m 爬升 / -12m 下降，内置室内天花板防穿顶与低头瞄准家具/吧台防误跳过滤）。
+  - 抓墙/抓梯中途同样可以直接瞬移登顶，传送前自动干净松手。
+- **三模式自由切换**：
+  - **普通舒适瞬移（默认，绿色）** / **自由瞬移（青蓝色直线，默认 20m，跨沟壑与特殊地形）** / **原生平滑移动**。
+  - 《剑与魔法》在游戏内 `Mod Options` 菜单切换；Quest 3 两款游戏在 **0.45 秒内双击左摇杆按下（L3）** 循环切换。
+- **强制瞬转视角（Quest 3）**：屏蔽右摇杆平滑/分步过渡旋转与闪避平滑转向，锁定单帧瞬转（Snap Turn）。
+- **特殊场景自动退让**：过场动画、菜单、死亡、交互、战斗连击、坐骑/流沙/巨神形态（阿斯加德之怒 2）、钩爪/滑翔/倒挂/蹲伏通风管道（蝙蝠侠）、游泳（剑与魔法）均已专项适配。
 
-```ini
-force_snap_turn=1
-snap_turn_angle=45
-max_range=15.0
-max_rise=12.0
-max_drop=12.0
-free_distance=20.0
-mode=0
+---
+
+## 四、仓库目录结构
+
+```text
+vr-comfort-teleport/
+├── games/
+│   ├── blade-and-sorcery/        # 《剑与魔法》PCVR Unity C# 模组（源码、安装脚本与测试）
+│   ├── batman-arkham-shadow/     # 《蝙蝠侠：阿卡姆之影》Quest 3 ARM64 原生模组
+│   └── asgards-wrath-2/          # 《阿斯加德之怒 2》Quest 3 ARM64 原生模组
+├── quest-common/                 # Quest 3 共用 ARM64 Hook、输入状态机与 3D 地形/登顶算法
+├── tools/                        # Quest 3 一键安装器、APK 打补丁、无损换包、编译与打包脚本
+└── tests/                        # Quest 3 ARM64 真机几何边界测试（47 项）与动态链接校验（16 项）
 ```
 
 ---
 
-## 四、目录结构、日志调试与一键还原
+## 五、开发者从源码构建
 
-- `common/`：共用 ARM64 内联钩子、输入状态机与 3D 地形/楼梯/攀爬寻路算法
-- `batman/`：《蝙蝠侠：阿卡姆之影》`libmain.so` 代理加载壳与 IL2CPP 模组源码
-- `wrath2/`：《阿斯加德之怒 2》`libplaycore.so` 代理加载壳与 UE4 原生模组源码
-- `tests/test_core.cpp`：Quest 3 ARM64 真机硬件自测（**47/47 通过**：含 16 级楼梯一键登顶、斜向楼梯、折返楼梯停中间平台、35° 斜坡、缓坡不误触发、吧台低头拦截 vs 抬头攀爬、11.5m 超高梯、13.5m 超限拦截、蹲伏 0.80m 通风管道放行 vs 站姿拦截、10m 跌落放行 vs 14m 深渊拦截、室内天花板防穿顶、微抖/NaN 保护与真机 ARM64 内联 Hook）
-- `tests/verify_installed_mods.cpp`：Quest 3 Android 14 动态链接器 `dlopen(RTLD_NOW)`、已安装 `libil2cpp.so`（30/30）/ `libUE4.so`（39/39）/ `libplaycore.so`（19/19）符号完整性与真实函数入口 Hook 实测（**16/16 通过**）
-- 持久化日志：`comfort_teleport.log` 位于两款游戏 `/sdcard/Android/data/<包名>/files/` 目录下；进图自动记录 `SELFTEST`。
-- 实机 12 项全自动边界测试脚本：进入游戏后可直接运行 `.\run_live_test.ps1 -Game wrath2 -Cmd edgesuite` 或 `.\run_live_test.ps1 -Game batman -Cmd all`（通过应用自建 `comfort_test_inbox.txt` 零 EACCES 下发，自动测完 12 项真实引擎边界并还原初始站位，同时保存双眼立体截图）。
-- `backups/original-apks/`：两款游戏完整原版 APK 备份；`backups/device-data/`：蝙蝠侠存档备份
-- **查看实时模组日志**：运行 `.\watch_logs.ps1`
-- **一键恢复原版（保留全部 OBB 与存档）**：运行 `.\restore_original.ps1`（或 `-Game batman` / `-Game wrath2`）
+- **《剑与魔法》（PCVR）**：在 `games/blade-and-sorcery/` 下运行 `.\build.ps1 -Tests`（自动查找 Steam 游戏目录与 Roslyn `csc.exe`，或通过 `-GameDir` / `-CompilerPath` 指定）。
+- **Quest 3 两款游戏**：准备 Android NDK r27c（放在 `tools/ndk/android-ndk-r27c` 或通过 `$env:ANDROID_NDK_CLANG` 指定），运行 `.\tools\build_quest.ps1` 编译 `.so`；运行 `.\tools\package_releases.ps1` 生成各游戏独立的 Release 分发包。
