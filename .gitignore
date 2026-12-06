@@ -1,0 +1,29 @@
+# Original game backups, saves, and extracted game binaries (never commit)
+backups/
+work/
+
+# Local NDK toolchain & signing keystore
+tools/ndk/
+tools/*.keystore
+tools/*.jks
+
+# Compiled artifacts & test binaries
+*/build/
+*.apk
+*.idsig
+*.so
+*.o
+*.a
+*.dex
+tests/test_core
+tests/test_core_arm64
+tests/verify_installed_mods
+tests/verify_installed_mods_arm64
+
+# Runtime logs, screenshots & OS junk
+last_*.png
+*.log
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
