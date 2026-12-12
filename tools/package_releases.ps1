@@ -1,21 +1,22 @@
 param(
-    [string]$BladeAndSorceryDist = ""
+    [string]$BladeAndSorceryDist = "",
+    [string]$OutputDir = ""
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
-$outDir = Join-Path $root "dist\releases"
-if (Test-Path $outDir) { Remove-Item -Recurse -Force $outDir }
+$outDir = if ($OutputDir) { [IO.Path]::GetFullPath($OutputDir) } else { Join-Path $root "dist\releases" }
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
 # 1. Blade & Sorcery (PCVR) Release Zip
-$bsStage = Join-Path $outDir "_stage_bs"
+$bsStage = Join-Path $outDir ("_stage_bs_" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path "$bsStage\ComfortTeleport" | Out-Null
 $bsLocalDist = Join-Path $root "games\blade-and-sorcery\dist\ComfortTeleport"
 $bsBinDir = if (Test-Path (Join-Path $bsLocalDist "ComfortTeleport.dll")) { $bsLocalDist } else { $BladeAndSorceryDist }
-if (Test-Path (Join-Path $bsBinDir "ComfortTeleport.dll")) {
+if ($bsBinDir -and (Test-Path (Join-Path $bsBinDir "ComfortTeleport.dll"))) {
     Copy-Item (Join-Path $bsBinDir "ComfortTeleport.dll") "$bsStage\ComfortTeleport\" -Force
     Copy-Item (Join-Path $root "games\blade-and-sorcery\manifest.json") "$bsStage\ComfortTeleport\" -Force
     Copy-Item (Join-Path $root "games\blade-and-sorcery\README.md") "$bsStage\" -Force
+    Copy-Item (Join-Path $root "games\blade-and-sorcery\install.ps1") "$bsStage\" -Force
     Compress-Archive -Path "$bsStage\*" -DestinationPath (Join-Path $outDir "ComfortTeleport-BladeAndSorcery-v0.3.0.zip") -Force
     Write-Host "Packaged ComfortTeleport-BladeAndSorcery-v0.3.0.zip"
 } else {
@@ -25,7 +26,7 @@ Remove-Item -Recurse -Force $bsStage
 
 # 2. Quest 3 Release Zip Builder (contains ONLY our compiled open-source .so + 1-click installer, ZERO copyrighted game files)
 function Build-QuestRelease([string]$gameKey, [string]$zipName, [string]$gameDir, [string[]]$soFiles, [string]$readmePath) {
-    $stage = Join-Path $outDir "_stage_$gameKey"
+    $stage = Join-Path $outDir ("_stage_$gameKey-" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Force -Path "$stage\prebuilt" | Out-Null
     foreach ($so in $soFiles) {
         $src = Join-Path $gameDir "build\$so"
@@ -36,6 +37,7 @@ function Build-QuestRelease([string]$gameKey, [string]$zipName, [string]$gameDir
     Copy-Item (Join-Path $PSScriptRoot "patch_apk.py") "$stage\" -Force
     Copy-Item (Join-Path $PSScriptRoot "quest_apk_swap.ps1") "$stage\" -Force
     Copy-Item (Join-Path $PSScriptRoot "restore_quest.ps1") "$stage\" -Force
+    Copy-Item (Join-Path $PSScriptRoot "run_live_test.ps1") "$stage\" -Force
     Copy-Item $readmePath "$stage\README.md" -Force
 
     # Thin 1-click wrapper scripts for end users (both .ps1 and double-click .bat!)

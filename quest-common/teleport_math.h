@@ -37,6 +37,12 @@ struct LandingResult {
     Vec3 point{};
     const char* reason = "no ground";
     bool is_ledge_or_climb = false;
+
+    // Recheck moving obstacles on release, but never jump to an unpreviewed
+    // floor or the far end of a free-mode ray when a nearby surface disappears.
+    bool MatchesPreview(const LandingResult& preview) const {
+        return valid && preview.valid && (point - preview.point).SqrLen() <= 0.5f * 0.5f;
+    }
 };
 
 // All solver inputs/outputs are in METERS in Y-up canonical space,

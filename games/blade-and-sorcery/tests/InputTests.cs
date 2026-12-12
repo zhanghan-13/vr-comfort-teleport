@@ -33,6 +33,8 @@ public static class InputTests
         Check(gate.Step(0, 0, 3.02, true) == StickAction.Cancel, "tiny accidental tap is cancelled");
         gate.Step(0, 0, 4, true); gate.Step(0, 1, 4.1, true);
         Check(gate.Step(float.NaN, 1, 4.2, true) == StickAction.Cancel, "invalid controller sample cancels");
+        gate.Step(0, 0, 5, true); gate.Step(0, 1, 5.1, true);
+        Check(gate.Step(0, 0, 7, true) == StickAction.Cancel, "stale input after headset sleep cannot release");
         Console.WriteLine("Input tests: " + count + "/" + count + " passed");
     }
 }

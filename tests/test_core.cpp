@@ -8,6 +8,7 @@
 #include "../quest-common/arm64_hook.h"
 #include "../quest-common/input_gate.h"
 #include "../quest-common/teleport_math.h"
+#include "../games/batman-arkham-shadow/src/runtime_ready.h"
 
 using namespace comfort;
 
@@ -135,16 +136,38 @@ static int DetourAdd(int a, int b) {
     return g_orig_add(a, b) + 1000;
 }
 
+static void TestBatmanStartup() {
+    struct FakeApi {
+        int tick = 0, reads = 0, domains = 0;
+        void* get_corlib() { return tick >= 3 ? this : nullptr; }
+        void* FindImage(void*, const char* name) {
+            ++reads;
+            int ready = std::strcmp(name, "Assembly-CSharp.dll") == 0 ? 5 : 7;
+            return tick >= ready ? this : nullptr;
+        }
+        void* domain_get() { ++domains; return this; }
+    } api;
+    auto advance = [&] { ++api.tick; };
+    EXPECT(!WaitForBatmanDomain(api, advance, 3) && !api.reads && !api.domains,
+           "Batman: loading the native library does not imply a usable IL2CPP runtime");
+    EXPECT(!WaitForBatmanDomain(api, advance, 4) && !api.domains,
+           "Batman: missing Unity assembly times out without calling domain_get");
+    EXPECT(WaitForBatmanDomain(api, advance, 2) == &api && api.domains == 1 && api.tick == 8,
+           "Batman: query domain only after stable core and game assemblies");
+}
+
 int main() {
-    // 1. Live ARM64 inline hook test on Quest 3 hardware!
+    TestBatmanStartup();
+    // 1. Isolated ARM64 test on the selected Android device.
     EXPECT(TargetAdd(3, 4) == 7, "TargetAdd pre-hook");
     bool ok = Arm64Hook::Install((void*)&TargetAdd, (void*)&DetourAdd, (void**)&g_orig_add);
-    EXPECT(ok, "Arm64Hook::Install succeeds on Quest 3 Android 14");
+    EXPECT(ok, "Arm64Hook::Install succeeds on this Android device");
     EXPECT(TargetAdd(3, 4) == 1007 && g_hook_calls == 1, "Arm64Hook detour + trampoline works");
 
     // 2. InputGate state machine tests
     InputGate gate;
     TeleportMode mode = TeleportMode::Normal;
+    EXPECT(gate.Step(0, 0.9f, 0.9, true) == StickAction::Idle, "Held during connection needs neutral first");
     EXPECT(gate.Step(0, 0, 1.0, true) == StickAction::Idle, "Neutral idle");
     EXPECT(gate.Step(0, 0.8f, 1.1, true) == StickAction::Begin, "Forward begins aim");
     EXPECT(gate.Step(0, 0.0f, 1.13, true) == StickAction::Cancel, "Too-short flick cancels");
@@ -158,6 +181,12 @@ int main() {
     EXPECT(gate.Step(0, 0.0f, 2.0, true) == StickAction::Idle, "Returns to neutral");
     EXPECT(gate.Step(0, 0.9f, 2.05, true) == StickAction::Begin, "Can aim after neutral");
     EXPECT(gate.Step(0, 0.9f, 2.1, false) == StickAction::Cancel, "Menu/disallowed cancels aim");
+    gate.Step(0, 0, 2.2, true);
+    gate.Step(0, 1, 2.3, true);
+    EXPECT(gate.Step(NAN, 1, 2.4, true) == StickAction::Cancel &&
+           gate.Step(0, 0, 2.5, true) == StickAction::Idle, "Bad tracking cannot become a release");
+    gate.Step(0, 1, 2.6, true);
+    EXPECT(gate.Step(0, INFINITY, 2.7, true) == StickAction::Cancel, "Infinite axis cancels aim");
 
     EXPECT(!gate.ProcessModeButton(true, 3.0, mode), "First L3 click");
     EXPECT(!gate.ProcessModeButton(false, 3.1, mode), "First L3 release");
@@ -166,10 +195,29 @@ int main() {
     EXPECT(!gate.ProcessModeButton(true, 4.0, mode), "Single L3 after window");
     EXPECT(!gate.ProcessModeButton(false, 4.1, mode), "Release");
     EXPECT(gate.ProcessModeButton(true, 4.2, mode) && mode == TeleportMode::Smooth, "Double L3 -> Smooth");
+    EXPECT(gate.SuppressWalking(mode, true, 0, 0.9f), "Switch to smooth while aiming cannot start walking");
+    EXPECT(!gate.SuppressWalking(mode, false, 0, 0), "Menus keep their own stick input");
+    EXPECT(gate.SuppressWalking(mode, true, 0, 0.9f), "Menu input cannot unlock smooth movement");
+    EXPECT(!gate.SuppressWalking(mode, true, 0, 0) && !gate.SuppressWalking(mode, true, 0, 1),
+           "Centering re-enables native walking");
     EXPECT(!gate.ProcessModeButton(false, 4.25, mode), "Release");
     EXPECT(!gate.ProcessModeButton(true, 5.0, mode), "First");
     EXPECT(!gate.ProcessModeButton(false, 5.05, mode), "Rel");
     EXPECT(gate.ProcessModeButton(true, 5.15, mode) && mode == TeleportMode::Normal, "Double L3 -> Normal");
+    EXPECT(gate.SuppressWalking(mode, true, 0, 0), "Teleport mode always suppresses walking in gameplay");
+    gate.ProcessModeButton(false, 5.2, mode);
+    gate.ProcessModeButton(true, 5.3, mode);
+    gate.ProcessModeButton(false, 5.4, mode, false);
+    EXPECT(!gate.ProcessModeButton(true, 5.5, mode), "Click before a menu cannot change mode after it closes");
+    gate.ProcessModeButton(false, 5.6, mode, false);
+    EXPECT(!gate.ProcessModeButton(true, 5.7, mode, false) && !gate.ProcessModeButton(true, 5.8, mode),
+           "Holding L3 through a menu cannot arm a click");
+    gate.Step(0, 0, 6, true);
+    gate.Step(0, 1, 6.1, true);
+    gate.Reset();
+    EXPECT(gate.Step(0, 0, 6.2, true) == StickAction::Idle, "Controller or world change discards old aim");
+    gate.Step(0, 1, 6.3, true);
+    EXPECT(gate.Step(0, 0, 8.0, true) == StickAction::Cancel, "No stale release after headset sleep");
 
     // 3. Comprehensive 20-scenario 3D geometry & boundary test world
     TestWorld w;
@@ -302,6 +350,12 @@ int main() {
     // 17. Free mode unrestricted
     LandingResult r9 = solver.AimFree(phys, {0, 1.2f, 0}, Vec3{0, 0.6f, 0.8f}.Normalized(), {0, 0, 0}, 20.0f, pts, cnt);
     EXPECT(r9.valid && r9.point.y > 5.0f, "Free mode aims unrestricted");
+    LandingResult preview = r1;
+    preview.point.x += 0.1f;
+    EXPECT(r1.MatchesPreview(preview), "Allow minor hand motion on release");
+    EXPECT(!r9.MatchesPreview(preview), "A disappearing surface cannot launch player into open space");
+    preview.valid = false;
+    EXPECT(!r1.MatchesPreview(preview) && !preview.MatchesPreview(r1), "Red preview or blocked release cancels");
 
     std::printf("TEST SUMMARY: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -10,6 +10,7 @@ namespace ComfortTeleport
         public bool Aiming { get; private set; }
         private bool armed;
         private double beganAt;
+        private double lastSample;
         private double cooldownUntil;
 
         public void Reset()
@@ -20,12 +21,14 @@ namespace ComfortTeleport
 
         public StickAction Step(float x, float y, double now, bool allowed)
         {
-            if (!allowed || float.IsNaN(x) || float.IsNaN(y) || float.IsInfinity(x) || float.IsInfinity(y))
+            if (!allowed || float.IsNaN(x) || float.IsNaN(y) || float.IsInfinity(x) || float.IsInfinity(y) ||
+                double.IsNaN(now) || double.IsInfinity(now) || (Aiming && (now < lastSample || now - lastSample > 0.5)))
             {
                 bool wasAiming = Aiming;
                 Reset();
                 return wasAiming ? StickAction.Cancel : StickAction.None;
             }
+            lastSample = now;
             bool neutral = x * x + y * y <= 0.25f * 0.25f;
             if (Aiming)
             {

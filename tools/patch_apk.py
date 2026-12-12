@@ -1,4 +1,4 @@
-import glob, os, sys, zipfile, subprocess, shutil
+import glob, os, re, sys, zipfile, subprocess, shutil
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -135,7 +135,27 @@ def patch_apk(orig_apk, out_apk, replacements, additions, copy_from_orig=None):
     os.remove(aligned_apk)
     print(f"Successfully built & signed: {out_apk}")
 
+def check_original(path, package, version, proxy, mod, renamed):
+    # A cached backup can predate a game update or be an interrupted adb pull.
+    aapt = _find_sdk_tool("aapt2.exe" if os.name == "nt" else "aapt2")
+    info = subprocess.check_output([aapt, "dump", "badging", path], encoding="utf-8", errors="replace")
+    identity = re.search(r"^package: name='([^']+)' versionCode='(\d+)'", info, re.MULTILINE)
+    if not identity or identity.groups() != (package, version):
+        raise ValueError(f"Backup does not match {package} versionCode={version}. Keep it separately.")
+    with zipfile.ZipFile(path) as z:
+        libs = {name.removeprefix("lib/arm64-v8a/") for name in z.namelist() if name.startswith("lib/arm64-v8a/")}
+        if proxy not in libs or mod in libs or renamed in libs or z.testzip() is not None:
+            raise ValueError("Original APK is incomplete or already modified")
+    env = os.environ.copy()
+    if JAVA_HOME:
+        env["JAVA_HOME"] = JAVA_HOME
+    subprocess.run([APKSIGNER, "verify", path], check=True, env=env)
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--check-original"]:
+        check_original(*sys.argv[2:])
+        sys.exit(0)
     # Usage: patch_apk.py <orig> <out> <replace|add|add_stored|copy_from_orig>:<apk_path>=<src> ...
     orig, out = sys.argv[1], sys.argv[2]
     repl, add, copy_orig = {}, {}, {}

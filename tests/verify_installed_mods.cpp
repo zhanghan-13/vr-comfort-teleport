@@ -12,7 +12,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "../common/arm64_hook.h"
+#include "../quest-common/arm64_hook.h"
 
 static int g_pass = 0, g_fail = 0;
 #define CHECK(cond, fmt, ...) do { \
@@ -109,7 +109,7 @@ int main(int argc, char** argv) {
     std::string bat_dir = argv[1];
     std::string w2_dir = argv[2];
 
-    std::printf("=== 1. Quest 3 Android 14 Bionic dlopen(RTLD_NOW) Verification ===\n");
+    std::printf("=== 1. Android Bionic dlopen(RTLD_NOW) Verification ===\n");
     {
         void* h = dlopen((bat_dir + "/libcomfort_batman.so").c_str(), RTLD_NOW);
         CHECK(h != nullptr, "dlopen(RTLD_NOW) libcomfort_batman.so (err=%s)", h ? "none" : dlerror());
@@ -138,6 +138,11 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (argc == 4 && std::strcmp(argv[3], "--mod-only") == 0) {
+        std::printf("MOD-ONLY SUMMARY: %d passed, %d failed (game libraries not checked)\n", g_pass, g_fail);
+        return g_fail == 0 ? 0 : 1;
+    }
+
     std::printf("\n=== 2. Batman Installed ELF & IL2CPP Export Verification ===\n");
     {
         ElfInfo orig_main;
@@ -147,7 +152,7 @@ int main(int argc, char** argv) {
         ElfInfo il2cpp;
         CHECK(il2cpp.Load((bat_dir + "/libil2cpp.so").c_str()), "Loaded installed Batman libil2cpp.so");
         const char* req_il2cpp[] = {
-            "il2cpp_domain_get", "il2cpp_thread_attach", "il2cpp_thread_detach",
+            "il2cpp_get_corlib", "il2cpp_domain_get", "il2cpp_thread_attach", "il2cpp_thread_detach",
             "il2cpp_domain_get_assemblies", "il2cpp_assembly_get_image", "il2cpp_image_get_name",
             "il2cpp_class_from_name", "il2cpp_class_get_name", "il2cpp_class_get_method_from_name",
             "il2cpp_class_get_methods", "il2cpp_method_get_name", "il2cpp_method_get_param_count",
@@ -165,7 +170,8 @@ int main(int argc, char** argv) {
                 ++missing;
             }
         }
-        CHECK(missing == 0, "All 30 required il2cpp_* exports verified in installed libil2cpp.so (missing=%d)", missing);
+        CHECK(missing == 0, "Checked %zu il2cpp_* exports in installed libil2cpp.so (missing=%d)",
+              sizeof(req_il2cpp) / sizeof(req_il2cpp[0]), missing);
     }
 
     std::printf("\n=== 3. Asgard's Wrath 2 Installed ELF, Proxy & Real Prologue Hook Verification ===\n");

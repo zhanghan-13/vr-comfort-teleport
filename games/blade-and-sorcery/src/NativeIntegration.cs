@@ -16,7 +16,7 @@ namespace ComfortTeleport
         public static void Prepare()
         {
             // Only the disposable sandbox test character: bypass physical calibration prompts.
-            if (Player.characterData != null && Player.characterData.mode.id == "Sandbox" &&
+            if (Player.characterData?.mode?.id == "Sandbox" &&
                 !Player.characterData.calibration.calibrated)
             {
                 Player.characterData.calibration.height = 1.75f;
@@ -30,7 +30,7 @@ namespace ComfortTeleport
             if (Running) return true;
             if (completed || LevelManager.state != LevelManager.State.Loaded || !GameManager.initialized) return false;
             if (!Level.current || !string.Equals(Level.current.data.id, "Arena", StringComparison.OrdinalIgnoreCase)) return false;
-            if (Player.characterData == null || !string.Equals(Player.characterData.mode.id, "Sandbox", StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(Player.characterData?.mode?.id, "Sandbox", StringComparison.OrdinalIgnoreCase))
             {
                 completed = true;
                 Debug.LogError("[ComfortTeleport INTEGRATION] Refused: automated player tests require Arena + Sandbox.");
@@ -75,10 +75,16 @@ namespace ComfortTeleport
             Vector3 originalPosition = p.transform.position;
             Quaternion originalRotation = p.transform.rotation;
             int oldFps = Application.targetFrameRate;
+            int oldMode = TeleportSettings.Movement;
             Application.targetFrameRate = 30;
             yield return new WaitForSecondsRealtime(1f);
             try
             {
+                TeleportSettings.Movement = (int)MovementMode.NormalTeleport;
+                var hmd = UnityEngine.XR.InputDevices.GetDeviceAtXRNode(UnityEngine.XR.XRNode.Head);
+                var left = UnityEngine.XR.InputDevices.GetDeviceAtXRNode(UnityEngine.XR.XRNode.LeftHand);
+                Debug.Log("[ComfortTeleport INTEGRATION] Simulated stick and aim; loader=" + PlayerControl.loader +
+                    " hmd=" + hmd.name + " userPresence=" + PlayerControl.userPresence + " leftDevice=" + left.isValid);
                 Debug.Log("[ComfortTeleport INTEGRATION] Player root=" + p.transform.position + " head=" + p.head.transform.position);
                 script.DiagnosticInput(Vector2.zero, false);
                 script.DiagnosticInput(Vector2.zero);
@@ -103,10 +109,15 @@ namespace ComfortTeleport
                 {
                     p.head.transform.rotation = Quaternion.LookRotation(Vector3.ProjectOnPlane(AimDirection, Vector3.up));
                     Debug.Log("[ComfortTeleport INTEGRATION] PREVIEW ready for visual inspection");
-                    yield return new WaitForSecondsRealtime(45f);
+                    float untilPreview = Time.realtimeSinceStartup + 45f;
+                    while (Time.realtimeSinceStartup < untilPreview)
+                    {
+                        script.DiagnosticInput(Vector2.up);
+                        yield return null;
+                    }
                 }
                 yield return new WaitForSecondsRealtime(0.15f);
-                Landing target = script.DiagnosticAim(AimOrigin, AimDirection);
+                Landing target = script.Preview;
                 float yaw = p.head.transform.eulerAngles.y;
                 script.DiagnosticInput(Vector2.zero);
                 Physics.SyncTransforms();
@@ -159,6 +170,26 @@ namespace ComfortTeleport
                 yield return new WaitForSecondsRealtime(0.3f);
                 if (FindAim(script, p))
                 {
+                    // Start with an invalid preview, then recover tracking on the release frame.
+                    Vector3 direction = AimDirection;
+                    AimDirection = Vector3.zero;
+                    script.DiagnosticInput(Vector2.zero);
+                    script.DiagnosticInput(Vector2.up);
+                    bool invalid = !script.Preview.Valid;
+                    yield return new WaitForSecondsRealtime(0.15f);
+                    AimDirection = direction;
+                    Vector3 start = p.transform.position;
+                    script.DiagnosticInput(Vector2.zero);
+                    Check(invalid && script.Preview.Valid && Vector3.Distance(start, p.transform.position) < 0.001f,
+                        "tracking recovery on release cannot teleport to an unseen destination");
+                    yield return new WaitForSecondsRealtime(0.3f);
+                    script.DiagnosticInput(Vector2.zero);
+                    script.DiagnosticInput(Vector2.up);
+                    yield return new WaitForSecondsRealtime(0.15f);
+                    start = p.transform.position;
+                    script.DiagnosticInput(Vector2.down);
+                    script.DiagnosticInput(Vector2.zero);
+                    Check(Vector3.Distance(start, p.transform.position) < 0.001f, "pulling back cancels in Arena");
                     script.DiagnosticInput(Vector2.zero);
                     script.DiagnosticInput(Vector2.up);
                     Vector3 pos = p.transform.position;
@@ -166,6 +197,7 @@ namespace ComfortTeleport
                     script.DiagnosticInput(Vector2.zero);
                     Check(Vector3.Distance(pos, p.transform.position) < 0.001f, "loss of permission during aim cancels without teleport");
                 }
+                else Check(false, "find a valid landing for cancellation tests");
             }
             finally
             {
@@ -176,6 +208,7 @@ namespace ComfortTeleport
                     weapon.Despawn();
                 }
                 p.Teleport(originalPosition, originalRotation, false, false);
+                TeleportSettings.Movement = oldMode;
                 Application.targetFrameRate = oldFps;
                 completed = true; Running = false;
             }

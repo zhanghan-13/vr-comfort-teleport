@@ -14,12 +14,20 @@
 #include "../../../quest-common/arm64_hook.h"
 #include "../../../quest-common/input_gate.h"
 #include "../../../quest-common/teleport_math.h"
+#include "../../../quest-common/live_roundtrip.h"
+#include "runtime_ready.h"
+#include "movement_policy.h"
 
 namespace {
 
 static constexpr const char* kLogPath = "/sdcard/Android/data/com.camouflaj.manta/files/comfort_teleport.log";
+#ifdef COMFORT_TEST
+static constexpr const char* kCmdPath = "inbox.txt";
+static constexpr const char* kResPath = "result.txt";
+#else
 static constexpr const char* kCmdPath = "/sdcard/Android/data/com.camouflaj.manta/files/comfort_test_inbox.txt";
 static constexpr const char* kResPath = "/sdcard/Android/data/com.camouflaj.manta/files/comfort_test_result.txt";
+#endif
 
 static double MonoSeconds() {
     struct timespec ts{};
@@ -33,12 +41,14 @@ static void ModLog(int prio, const char* level, const char* fmt, ...) {
     va_start(ap, fmt);
     std::vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
+#ifndef COMFORT_TEST
     __android_log_print(prio, "ComfortBatman", "%s", buf);
     FILE* f = std::fopen(kLogPath, "a");
     if (f) {
         std::fprintf(f, "[%.2f][%s] %s\n", MonoSeconds(), level, buf);
         std::fclose(f);
     }
+#endif
 }
 
 #define LOGI(...) ModLog(ANDROID_LOG_INFO,  "I", __VA_ARGS__)
@@ -87,6 +97,7 @@ static Vec3 QuatRotate(const Quat& q, const Vec3& v) {
 // IL2CPP Dynamic API Table
 // ============================================================================
 struct Il2CppApi {
+    void* (*get_corlib)() = nullptr;
     void* (*domain_get)() = nullptr;
     void* (*thread_attach)(void*) = nullptr;
     void  (*thread_detach)(void*) = nullptr;
@@ -120,6 +131,7 @@ struct Il2CppApi {
 
     bool Load(void* lib) {
         #define SYM(field, name) field = reinterpret_cast<decltype(field)>(dlsym(lib, name)); if (!field) { LOGE("Missing %s", name); return false; }
+        SYM(get_corlib, "il2cpp_get_corlib");
         SYM(domain_get, "il2cpp_domain_get");
         SYM(thread_attach, "il2cpp_thread_attach");
         SYM(thread_detach, "il2cpp_thread_detach");
@@ -157,7 +169,9 @@ struct Il2CppApi {
     void* FindImage(void* domain, const char* target_name) {
         size_t count = 0;
         void** asms = domain_get_assemblies(domain, &count);
+        if (!asms) return nullptr;
         for (size_t i = 0; i < count; ++i) {
+            if (!asms[i]) continue;
             void* img = assembly_get_image(asms[i]);
             const char* n = img ? image_get_name(img) : nullptr;
             if (n && std::strcmp(n, target_name) == 0) return img;
@@ -324,6 +338,15 @@ struct UnityVisuals {
     bool visible = false;
     Vec3 arc_pts[TeleportSolver::kMaxArcPoints];
     int arc_count = 0;
+
+    // A successful void IL2CPP method and an exception both return null.
+    static bool InvokeVoid(void* method, void* obj, void** params) {
+        if (!method) return false;
+        void* exc = nullptr;
+        g_il2cpp.runtime_invoke(method, obj, params, &exc);
+        if (exc) LOGW("IL2CPP exception invoking %s", g_il2cpp.method_get_name(method));
+        return exc == nullptr;
+    }
 
     static void* Invoke(void* method, void* obj, void** params = nullptr) {
         if (!method) return nullptr;
@@ -674,71 +697,51 @@ static void TriggerHaptic(void* game_pawn, float strength, float duration) {
     UnityVisuals::Invoke(g_refs.mPlayerPawn_HapticRumble, game_pawn, args);
 }
 
-static bool IsEligibleMovement(const char* move_name, bool /*is_free*/, bool& out_is_climbing, bool& out_needs_std_reset) {
-    out_is_climbing = false;
-    out_needs_std_reset = false;
-    if (!move_name) return false;
-    if (std::strcmp(move_name, "ClimbMovement") == 0) {
-        out_is_climbing = true;
-        out_needs_std_reset = true;
-        return true;
-    }
-    if (std::strcmp(move_name, "StandardMovement") == 0 ||
-        std::strcmp(move_name, "SprintMovement") == 0 ||
-        std::strcmp(move_name, "IdleMovement") == 0 ||
-        std::strcmp(move_name, "InertialMovement") == 0) {
-        return true;
-    }
-    if (std::strcmp(move_name, "TightRopeMovement") == 0 ||
-        std::strcmp(move_name, "MantleMovement") == 0 ||
-        std::strcmp(move_name, "WallRunMovement") == 0 ||
-        std::strcmp(move_name, "VerticalWallRunMovement") == 0 ||
-        std::strcmp(move_name, "PerchMovement") == 0 ||
-        std::strcmp(move_name, "SlideMovement") == 0 ||
-        std::strcmp(move_name, "JumpMovement") == 0 ||
-        std::strcmp(move_name, "FallMovement") == 0) {
-        out_needs_std_reset = true;
-        return true;
-    }
-    return false;
-}
+using namespace comfort::batman;
+static Route g_input_route = Route::Blocked;
 
-static void ExecuteBatmanTeleport(void* game_pawn, void* curr_move, bool is_climbing, bool needs_std_reset, const LandingResult& landing) {
+static bool ExecuteBatmanTeleport(void* game_pawn, void* curr_move, bool is_climbing, bool needs_std_reset,
+                                  const LandingResult& landing, bool feedback = true) {
+    if (!landing.valid || !landing.point.IsFinite() || !UnityVisuals::IsUnityAlive(game_pawn)) return false;
     g_vis.EnsureCreated();
     void* tp = g_vis.h_teleporter ? g_il2cpp.gchandle_get_target(g_vis.h_teleporter) : nullptr;
     void* dest_tr = g_vis.h_dest_tr ? g_il2cpp.gchandle_get_target(g_vis.h_dest_tr) : nullptr;
-    if (!UnityVisuals::IsUnityAlive(tp) || !UnityVisuals::IsUnityAlive(dest_tr)) {
+    if (!g_refs.icall_Transform_set_position ||
+        !g_refs.mTeleportPlayerPawn_Teleport3 || !UnityVisuals::IsUnityAlive(tp) ||
+        !UnityVisuals::IsUnityAlive(dest_tr)) {
         LOGW("Teleport helper not ready");
-        return;
+        return false;
     }
 
-    // If currently climbing a wall/ladder/vent, release both climb grips cleanly first!
-    if (is_climbing && UnityVisuals::IsUnityAlive(curr_move) && g_refs.mClimbMovement_EndHold) {
+    // Do not release a hold or cancel a glide without a usable landing path.
+    void* std_m = nullptr;
+    if (needs_std_reset) {
+        if (!g_refs.mGamePawn_get_StandardMovement || !g_refs.mGamePawn_StartMovement) return false;
+        std_m = UnityVisuals::Invoke(g_refs.mGamePawn_get_StandardMovement, game_pawn);
+        if (!UnityVisuals::IsUnityAlive(std_m)) return false;
+    }
+    if (is_climbing && (!UnityVisuals::IsUnityAlive(curr_move) || !g_refs.mClimbMovement_EndHold)) return false;
+    if (is_climbing) {
         int32_t hl = g_refs.climb_left_val;
         int32_t hr = g_refs.climb_right_val;
         void* al[1] = {&hl};
         void* ar[1] = {&hr};
-        UnityVisuals::Invoke(g_refs.mClimbMovement_EndHold, curr_move, al);
-        UnityVisuals::Invoke(g_refs.mClimbMovement_EndHold, curr_move, ar);
+        if (!UnityVisuals::InvokeVoid(g_refs.mClimbMovement_EndHold, curr_move, al) ||
+            !UnityVisuals::InvokeVoid(g_refs.mClimbMovement_EndHold, curr_move, ar)) return false;
     }
-    if (needs_std_reset && g_refs.mGamePawn_get_StandardMovement && g_refs.mGamePawn_StartMovement) {
-        void* std_m = UnityVisuals::Invoke(g_refs.mGamePawn_get_StandardMovement, game_pawn);
-        if (UnityVisuals::IsUnityAlive(std_m)) {
-            bool force = true;
-            void* sa[2] = {std_m, &force};
-            UnityVisuals::Invoke(g_refs.mGamePawn_StartMovement, game_pawn, sa);
-        }
+    if (needs_std_reset) {
+        bool force = true;
+        void* sa[2] = {std_m, &force};
+        if (!UnityVisuals::InvokeVoid(g_refs.mGamePawn_StartMovement, game_pawn, sa)) return false;
     }
 
     Vec3 dest = {landing.point.x, landing.point.y + TeleportSolver::kLiftMeters, landing.point.z};
     g_refs.icall_Transform_set_position(dest_tr, &dest);
 
     // Use native TeleportPlayerPawn.Teleport(PlayerPawn, Transform, matchFacingDirection=false)
-    if (g_refs.mTeleportPlayerPawn_Teleport3) {
-        bool match_facing = false;
-        void* args[3] = {game_pawn, dest_tr, &match_facing};
-        UnityVisuals::Invoke(g_refs.mTeleportPlayerPawn_Teleport3, tp, args);
-    }
+    bool match_facing = false;
+    void* args[3] = {game_pawn, dest_tr, &match_facing};
+    if (!UnityVisuals::InvokeVoid(g_refs.mTeleportPlayerPawn_Teleport3, tp, args)) return false;
 
     // Clear residual velocity & snap hand trackers cleanly
     if (g_refs.mGamePawn_get_CharacterRig) {
@@ -752,32 +755,33 @@ static void ExecuteBatmanTeleport(void* game_pawn, void* curr_move, bool is_clim
     if (g_refs.mPlayerPawn_SnapTrackers) {
         UnityVisuals::Invoke(g_refs.mPlayerPawn_SnapTrackers, game_pawn);
     }
-    TriggerHaptic(game_pawn, 0.30f, 0.055f);
+    if (feedback) TriggerHaptic(game_pawn, 0.30f, 0.055f);
     LOGI("Teleported -> (%.2f, %.2f, %.2f) [%s]", dest.x, dest.y, dest.z, landing.reason);
+    return true;
 }
 
-static bool EvaluateAim(void* game_pawn, bool is_free, bool is_climbing, LandingResult& out_landing) {
+static bool ReadBatmanScene(void* game_pawn, UnityPhysCtx& pctx, Vec3& foot, float& eye_h,
+                            bool require_ground = false) {
     void* head_obj = UnityVisuals::Invoke(g_refs.mPlayerPawn_get_PlayerHead, game_pawn);
-    void* hand_obj = UnityVisuals::Invoke(g_refs.mPlayerPawn_get_LeftHandTracker, game_pawn);
-    Vec3 head{}, origin{}, dir{};
-    if (!GetTransformPos(head_obj, head) || !GetTransformPos(hand_obj, origin) || !GetTransformForward(hand_obj, dir)) {
-        return false;
-    }
-
-    Vec3 foot = {head.x, head.y - 1.55f, head.z};
+    Vec3 head{};
+    if (!GetTransformPos(head_obj, head)) return false;
+    foot = {head.x, head.y - 1.55f, head.z};
+    bool grounded = false;
     if (g_refs.mGamePawn_get_GroundPos) {
         void* gp_box = UnityVisuals::Invoke(g_refs.mGamePawn_get_GroundPos, game_pawn);
         if (gp_box) {
             Vec3 gp = *reinterpret_cast<Vec3*>(g_il2cpp.object_unbox(gp_box));
             if (gp.IsFinite()) {
                 foot = {head.x, gp.y, head.z};
+                grounded = true;
             }
         }
     }
-    float eye_h = head.y - foot.y;
+    eye_h = head.y - foot.y;
+    if (require_ground && (!grounded || !g_refs.icall_RaycastTest || eye_h < 1.15f || eye_h > 2.3f))
+        return false;
     if (eye_h < 0.7f || eye_h > 2.4f) eye_h = 1.55f;
 
-    UnityPhysCtx pctx{};
     if (!g_refs.icall_get_defaultPhysicsScene) return false;
     g_refs.icall_get_defaultPhysicsScene(&pctx.scene_handle);
 
@@ -798,7 +802,16 @@ static bool EvaluateAim(void* game_pawn, bool is_free, bool is_climbing, Landing
     if (ceil_mask == 0) ceil_mask = ground_mask;
     pctx.layer_mask = ground_mask | ceil_mask;
     pctx.clear_mask = ground_mask | ceil_mask;
+    return true;
+}
 
+static bool EvaluateAim(void* game_pawn, bool is_free, bool is_climbing, LandingResult& out_landing) {
+    void* hand_obj = UnityVisuals::Invoke(g_refs.mPlayerPawn_get_LeftHandTracker, game_pawn);
+    Vec3 origin{}, dir{}, foot{};
+    float eye_h = 0;
+    UnityPhysCtx pctx{};
+    if (!GetTransformPos(hand_obj, origin) || !GetTransformForward(hand_obj, dir) ||
+        !ReadBatmanScene(game_pawn, pctx, foot, eye_h)) return false;
     PhysicsCallbacks phys{};
     phys.ctx = &pctx;
     phys.raycast = Batman_Raycast;
@@ -847,10 +860,15 @@ static void WriteTestResult(const char* text, bool append = true) {
 }
 
 struct BatmanLiveTest {
+    comfort::LiveRoundTrip trip;
     double last_poll = 0.0;
     double drawtest_until = 0.0;
     bool snaptest_pending = false;
+    bool drew = false;
     bool tptest_return_pending = false;
+    bool checking_return = false;
+    float moved = 0;
+    float target_error = 0;
     double tptest_return_at = 0.0;
     Vec3 tptest_origin{};
     Vec3 tptest_target{};
@@ -859,7 +877,25 @@ struct BatmanLiveTest {
 static BatmanLiveTest g_test;
 
 static void ProcessBatmanTestCommands(void* game_pawn, void* curr_move, const char* move_name,
-                                      bool is_climbing, bool needs_std_reset, bool allowed, double now) {
+                                      bool is_climbing, bool needs_std_reset, bool allowed, double now,
+                                      bool idle) {
+    const bool ready = allowed && idle && g_mode == TeleportMode::Normal &&
+        !g_gate.IsAiming() && game_pawn == g_selftest_pawn && move_name &&
+        (!std::strcmp(move_name, "StandardMovement") || !std::strcmp(move_name, "IdleMovement"));
+    if (!ready) g_test.trip.Interrupt(WriteTestResult);
+    if (g_test.trip.Active()) {
+        UnityPhysCtx ctx{};
+        Vec3 foot{};
+        float height{};
+        if (!ReadBatmanScene(game_pawn, ctx, foot, height, true))
+            return g_test.trip.Interrupt(WriteTestResult);
+        const PhysicsCallbacks physics{&ctx, Batman_Raycast, Batman_SpaceClear};
+        g_test.trip.Step(comfort::TestClock(), foot, height, g_solver, physics,
+            [&](const LandingResult& lr) {
+                return ExecuteBatmanTeleport(game_pawn, curr_move, false, false, lr, false);
+            }, WriteTestResult);
+        return;
+    }
     if (g_test.snaptest_pending && g_refs.mPlayerPawn_get_TurnController && g_refs.off_tc_currTurnMethod >= 0) {
         g_test.snaptest_pending = false;
         void* tc = UnityVisuals::Invoke(g_refs.mPlayerPawn_get_TurnController, game_pawn);
@@ -867,7 +903,7 @@ static void ProcessBatmanTestCommands(void* game_pawn, void* curr_move, const ch
             ? *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(tc) + g_refs.off_tc_currTurnMethod)
             : -1;
         char buf[192];
-        std::snprintf(buf, sizeof(buf), "[SNAPTEST] after force-Smooth -> TurnMethod=%d (expected %d) => %s\n",
+        std::snprintf(buf, sizeof(buf), "[SNAPTEST] TurnMethod=%d (expected %d) => %s\n",
                       tm, g_refs.snap_turn_method_val, (tm == g_refs.snap_turn_method_val) ? "PASS" : "FAIL");
         LOGI("%s", buf);
         WriteTestResult(buf);
@@ -875,9 +911,16 @@ static void ProcessBatmanTestCommands(void* game_pawn, void* curr_move, const ch
 
     if (g_test.tptest_return_pending && now >= g_test.tptest_return_at && game_pawn == g_test.tptest_pawn) {
         g_test.tptest_return_pending = false;
+        if (!allowed || is_climbing || needs_std_reset) {
+            WriteTestResult("[ABORTED] gameplay interrupted; check position before resuming\n");
+            return;
+        }
         void* head_obj = UnityVisuals::Invoke(g_refs.mPlayerPawn_get_PlayerHead, game_pawn);
         Vec3 head{};
-        GetTransformPos(head_obj, head);
+        if (!GetTransformPos(head_obj, head)) {
+            WriteTestResult("[ABORTED] no head transform; check position before resuming\n");
+            return;
+        }
         Vec3 cur_foot{head.x, head.y - 1.55f, head.z};
         if (g_refs.mGamePawn_get_GroundPos) {
             void* gp_box = UnityVisuals::Invoke(g_refs.mGamePawn_get_GroundPos, game_pawn);
@@ -886,18 +929,30 @@ static void ProcessBatmanTestCommands(void* game_pawn, void* curr_move, const ch
                 if (gp.IsFinite()) cur_foot = {head.x, gp.y, head.z};
             }
         }
-        float moved = (cur_foot - g_test.tptest_origin).Len();
-        float err_t = (cur_foot - g_test.tptest_target).Len();
-        LandingResult back{};
-        back.valid = true;
-        back.point = g_test.tptest_origin;
-        back.reason = "selftest return";
-        ExecuteBatmanTeleport(game_pawn, curr_move, false, false, back);
-        char buf[256];
-        std::snprintf(buf, sizeof(buf), "[TPTEST] moved=%.2fm errTarget=%.2fm returned => %s\n",
-                      moved, err_t, (moved > 0.25f && err_t < 0.45f) ? "PASS" : "CHECK");
-        LOGI("%s", buf);
-        WriteTestResult(buf);
+        float distance_from_start = (cur_foot - g_test.tptest_origin).Len();
+        if (!g_test.checking_return) {
+            g_test.moved = distance_from_start;
+            g_test.target_error = (cur_foot - g_test.tptest_target).Len();
+            LandingResult back{};
+            back.valid = true;
+            back.point = g_test.tptest_origin;
+            back.reason = "selftest return";
+            if (!ExecuteBatmanTeleport(game_pawn, curr_move, false, false, back)) {
+                g_test.tptest_return_pending = false;
+                WriteTestResult("[ABORTED] Return teleport failed. Check position.\n");
+                return;
+            }
+            g_test.checking_return = true;
+            g_test.tptest_return_pending = true;
+            g_test.tptest_return_at = now + 0.15;
+        } else {
+            bool ok = g_test.moved > 0.25f && g_test.target_error < 0.45f && distance_from_start < 0.35f;
+            char buf[256];
+            std::snprintf(buf, sizeof(buf), "[TPTEST] moved=%.2fm errTarget=%.2fm errReturn=%.2fm => %s\n",
+                          g_test.moved, g_test.target_error, distance_from_start, ok ? "PASS" : "CHECK");
+            LOGI("%s", buf);
+            WriteTestResult(buf);
+        }
     }
 
     if (g_test.drawtest_until > 0.0) {
@@ -916,16 +971,17 @@ static void ProcessBatmanTestCommands(void* game_pawn, void* curr_move, const ch
                 lr.is_ledge_or_climb = true;
                 lr.reason = "drawtest";
                 g_vis.Show(lr, false);
+                g_test.drew |= g_vis.visible;
             }
         } else {
             g_test.drawtest_until = 0.0;
             g_vis.Hide();
-            WriteTestResult("[DRAWTEST] 2.0s Unity LineRenderer draw + Hide complete => PASS\n");
-            LOGI("[DRAWTEST] complete => PASS");
+            WriteTestResult(g_test.drew ? "[DRAWTEST] draw submitted => PASS\n" : "[DRAWTEST] no renderer => FAIL\n");
         }
     }
 
-    if (now - g_test.last_poll < 0.25) return;
+    if (g_test.snaptest_pending || g_test.tptest_return_pending || g_test.drawtest_until > 0.0 ||
+        now - g_test.last_poll < 0.25) return;
     g_test.last_poll = now;
     struct stat st{};
     if (stat(kCmdPath, &st) != 0 || st.st_size <= 0) return;
@@ -945,7 +1001,16 @@ static void ProcessBatmanTestCommands(void* game_pawn, void* curr_move, const ch
     if (cmd[0] == '\0') return;
     LOGI("Executing Batman live test command: '%s'", cmd);
     WriteTestResult("", false);
-    bool do_all = (std::strcmp(cmd, "all") == 0);
+    if (std::strncmp(cmd, "roundtrip-", 10) == 0) {
+        g_test.trip.Start(cmd, ready, comfort::TestClock(), WriteTestResult);
+        return;
+    }
+    g_test.trip.Interrupt(WriteTestResult);
+    bool do_all = (std::strcmp(cmd, "all") == 0 || std::strcmp(cmd, "edgesuite") == 0);
+    if ((do_all || std::strcmp(cmd, "tptest") == 0) && (!allowed || is_climbing || needs_std_reset)) {
+        WriteTestResult("[SKIPPED] need active on-foot gameplay\n");
+        return;
+    }
 
     if (do_all || std::strcmp(cmd, "status") == 0) {
         const char* pcls = g_il2cpp.class_get_name(g_il2cpp.object_get_class(game_pawn));
@@ -957,9 +1022,10 @@ static void ProcessBatmanTestCommands(void* game_pawn, void* curr_move, const ch
             ? *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(tc) + g_refs.off_tc_currTurnMethod) : -1;
         char buf[384];
         std::snprintf(buf, sizeof(buf),
-            "[STATUS] pawn=%s move=%s allowed=%d climb=%d turnMethod=%d headOk=%d(%.2f,%.2f,%.2f)\n",
+            "[STATUS] pawn=%s move=%s allowed=%d climb=%d turnMethod=%d headOk=%d(%.2f,%.2f,%.2f) rt=%lld\n",
             pcls ? pcls : "?", move_name ? move_name : "?", allowed ? 1 : 0,
-            is_climbing ? 1 : 0, tm, ok_h ? 1 : 0, head.x, head.y, head.z);
+            is_climbing ? 1 : 0, tm, ok_h ? 1 : 0, head.x, head.y, head.z,
+            g_test.trip.Issue(ready && ok_h && !do_all, comfort::TestClock()));
         LOGI("%s", buf);
         WriteTestResult(buf);
     }
@@ -1006,13 +1072,13 @@ static void ProcessBatmanTestCommands(void* game_pawn, void* curr_move, const ch
         if (g_refs.mPlayerPawn_get_TurnController && g_refs.off_tc_currTurnMethod >= 0) {
             void* tc = UnityVisuals::Invoke(g_refs.mPlayerPawn_get_TurnController, game_pawn);
             if (UnityVisuals::IsUnityAlive(tc)) {
-                *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(tc) + g_refs.off_tc_currTurnMethod) = g_refs.snap_turn_method_val + 2;
                 g_test.snaptest_pending = true;
             }
         }
     }
 
     if (do_all || std::strcmp(cmd, "drawtest") == 0) {
+        g_test.drew = false;
         g_test.drawtest_until = now + 2.0;
         WriteTestResult("[DRAWTEST] started 2.0s live Unity stereo arc draw...\n");
     }
@@ -1051,7 +1117,11 @@ static void ProcessBatmanTestCommands(void* game_pawn, void* curr_move, const ch
                 g_test.tptest_origin = foot;
                 g_test.tptest_target = chosen.point;
                 g_test.tptest_pawn = game_pawn;
-                ExecuteBatmanTeleport(game_pawn, curr_move, is_climbing, needs_std_reset, chosen);
+                g_test.checking_return = false;
+                if (!ExecuteBatmanTeleport(game_pawn, curr_move, is_climbing, needs_std_reset, chosen)) {
+                    WriteTestResult("[ABORTED] Outbound teleport failed.\n");
+                    return;
+                }
                 g_test.tptest_return_pending = true;
                 g_test.tptest_return_at = now + 0.15;
                 char buf[256];
@@ -1072,7 +1142,14 @@ using InputMoveUpdateFn = void(*)(void* self, void* input_move, const void* meth
 static InputMoveUpdateFn g_orig_InputMovementUpdate = nullptr;
 
 static void Hook_GamePawn_InputMovementUpdate(void* self, void* input_move, const void* method) {
+    static bool reported = false;
+    if (!reported) {
+        reported = true;
+        LOGI("Input callback entered: pawn=%d input=%d", !!self, !!input_move);
+    }
     if (!self || !input_move || !g_orig_InputMovementUpdate) {
+        g_test.trip.Interrupt(WriteTestResult);
+        g_gate.Reset();
         if (g_orig_InputMovementUpdate) g_orig_InputMovementUpdate(self, input_move, method);
         return;
     }
@@ -1091,7 +1168,7 @@ static void Hook_GamePawn_InputMovementUpdate(void* self, void* input_move, cons
         }
     }
 
-    double now = g_refs.icall_Time_get_realtimeSinceStartup ? g_refs.icall_Time_get_realtimeSinceStartup() : 0.0;
+    double now = MonoSeconds();
     float time_scale = g_refs.icall_Time_get_timeScale ? g_refs.icall_Time_get_timeScale() : 1.0f;
 
     // Read stick & L3 click before any suppression
@@ -1103,13 +1180,6 @@ static void Hook_GamePawn_InputMovementUpdate(void* self, void* input_move, cons
     }
     if (g_refs.off_primaryJoystickPress >= 0) {
         l3_press = (im[g_refs.off_primaryJoystickPress] != 0);
-    }
-
-    if (g_gate.ProcessModeButton(l3_press, now, g_mode)) {
-        g_vis.Hide();
-        float pulse = (g_mode == TeleportMode::Normal) ? 0.25f : (g_mode == TeleportMode::Free ? 0.55f : 0.85f);
-        TriggerHaptic(self, pulse, 0.12f);
-        LOGI("Mode switched -> %d (0=Normal, 1=Free, 2=Smooth)", static_cast<int>(g_mode));
     }
 
     // Check pause / defeated / active movement eligibility
@@ -1132,16 +1202,34 @@ static void Hook_GamePawn_InputMovementUpdate(void* self, void* input_move, cons
         ? g_il2cpp.class_get_name(g_il2cpp.object_get_class(curr_move))
         : nullptr;
 
-    bool is_climbing = false;
-    bool needs_std_reset = false;
-    bool is_free = (g_mode == TeleportMode::Free);
-    bool allowed = (g_mode != TeleportMode::Smooth) && (time_scale > 0.01f) && !defeated && !move_change_blocked &&
-                   IsEligibleMovement(move_name, is_free, is_climbing, needs_std_reset);
-
+    Route route = ResolveRoute(move_name);
+    const bool is_climbing = route == Route::Climb;
+    const bool needs_std_reset = NeedsStandard(route);
+    if (route != g_input_route) {
+        g_gate.Reset();
+        g_vis.Hide();
+        g_input_route = route;
+    }
     if (self != g_selftest_pawn && time_scale > 0.01f && move_name) {
+        g_gate.Reset();
+        g_vis.Hide();
+        g_test.trip.Interrupt(WriteTestResult);
+        g_test = {};
         g_selftest_pawn = self;
         RunBatmanSelfTest(self, move_name);
     }
+    const bool gameplay = CanAim(route, time_scale, defeated, move_change_blocked,
+        g_refs.mGamePawn_get_StandardMovement && g_refs.mGamePawn_StartMovement,
+        g_refs.mClimbMovement_EndHold != nullptr);
+    if (g_gate.ProcessModeButton(l3_press, now, g_mode, gameplay)) {
+        g_vis.Hide();
+        float pulse = (g_mode == TeleportMode::Normal) ? 0.25f : (g_mode == TeleportMode::Free ? 0.55f : 0.85f);
+        TriggerHaptic(self, pulse, 0.12f);
+        LOGI("Mode switched -> %d (0=Normal, 1=Free, 2=Smooth)", static_cast<int>(g_mode));
+    }
+    const bool is_free = g_mode == TeleportMode::Free;
+    const bool allowed = gameplay && g_mode != TeleportMode::Smooth;
+    const bool suppress = g_gate.SuppressWalking(g_mode, gameplay, stick.x, stick.y);
 
     // Enforce instant snap turn on the pawn's TurnController as well
     if (g_cfg.force_snap_turn && g_refs.mPlayerPawn_get_TurnController && g_refs.off_tc_currTurnMethod >= 0) {
@@ -1154,16 +1242,21 @@ static void Hook_GamePawn_InputMovementUpdate(void* self, void* input_move, cons
         }
     }
 
-    ProcessBatmanTestCommands(self, curr_move, move_name, is_climbing, needs_std_reset, allowed, now);
+    ProcessBatmanTestCommands(self, curr_move, move_name, is_climbing, needs_std_reset, allowed, now,
+                              !l3_press && stick.x * stick.x + stick.y * stick.y <= 0.04f);
 
     StickAction act = g_gate.Step(stick.x, stick.y, now, allowed);
     if (act == StickAction::Begin || act == StickAction::Aim) {
         if (EvaluateAim(self, is_free, is_climbing, g_last_landing)) {
             g_vis.Show(g_last_landing, is_free);
+        } else {
+            g_gate.Reset();
+            g_vis.Hide();
         }
     } else if (act == StickAction::Release) {
-        if (EvaluateAim(self, is_free, is_climbing, g_last_landing) && g_last_landing.valid) {
-            ExecuteBatmanTeleport(self, curr_move, is_climbing, needs_std_reset, g_last_landing);
+        LandingResult checked{};
+        if (g_vis.visible && EvaluateAim(self, is_free, is_climbing, checked) && checked.MatchesPreview(g_last_landing)) {
+            ExecuteBatmanTeleport(self, curr_move, is_climbing, needs_std_reset, checked);
         }
         g_vis.Hide();
     } else if (act == StickAction::Cancel || (!allowed && g_test.drawtest_until <= 0.0)) {
@@ -1171,7 +1264,7 @@ static void Hook_GamePawn_InputMovementUpdate(void* self, void* input_move, cons
     }
 
     // Suppress smooth left-stick locomotion when teleport mode is active in eligible movement states!
-    if (allowed && g_refs.input_move_size > 0 && g_refs.input_move_size <= 2048) {
+    if (suppress) {
         alignas(16) uint8_t copy[2048];
         std::memcpy(copy, im, static_cast<size_t>(g_refs.input_move_size));
         Vec2 zero2{0.0f, 0.0f};
@@ -1246,24 +1339,25 @@ extern "C" __attribute__((visibility("default"))) void ComfortMod_Init() {
         return;
     }
 
-    // Wait for IL2CPP domain + Assembly-CSharp.dll
-    void* domain = nullptr;
-    void* img_csharp = nullptr;
-    for (int i = 0; i < 400; ++i) {
-        domain = g_il2cpp.domain_get();
-        if (domain) {
-            img_csharp = g_il2cpp.FindImage(domain, "Assembly-CSharp.dll");
-            if (img_csharp) break;
-        }
-        usleep(100000);
-    }
-    if (!domain || !img_csharp) {
-        LOGE("Timed out waiting for Assembly-CSharp.dll");
+    LOGI("Waiting for IL2CPP core and game assemblies");
+    void* domain = comfort::WaitForBatmanDomain(g_il2cpp, [] { usleep(100000); });
+    if (!domain) {
+        LOGE("IL2CPP domain not ready. Comfort Teleport disabled.");
         return;
     }
 
     void* thr = g_il2cpp.thread_attach(domain);
+    if (!thr) {
+        LOGE("IL2CPP thread attach failed. Comfort Teleport disabled.");
+        return;
+    }
+    void* img_csharp = g_il2cpp.FindImage(domain, "Assembly-CSharp.dll");
     void* img_core = g_il2cpp.FindImage(domain, "UnityEngine.CoreModule.dll");
+    if (!img_csharp || !img_core) {
+        LOGE("IL2CPP assemblies unavailable after attach. Comfort Teleport disabled.");
+        g_il2cpp.thread_detach(thr);
+        return;
+    }
     void* img_xrf = g_il2cpp.FindImage(domain, "XRFramework.dll");
 
     g_refs.kGamePawn = g_il2cpp.class_from_name(img_csharp, "Manta.ActorFramework", "GamePawn");
@@ -1401,6 +1495,19 @@ extern "C" __attribute__((visibility("default"))) void ComfortMod_Init() {
          g_refs.input_move_size, g_refs.off_primaryJoystick, g_refs.off_primaryJoystickRaw,
          g_refs.off_primaryJoystickPress, g_refs.off_sprintTrigger, g_refs.off_sprintHeld,
          g_refs.off_tc_currTurnMethod, g_refs.snap_turn_method_val);
+
+    // An incompatible InputMove layout must not enable teleport alongside native walking.
+    auto fits = [](int offset, int size) {
+        return offset < 0 || offset <= g_refs.input_move_size - size;
+    };
+    if (g_refs.input_move_size <= 0 || g_refs.input_move_size > 2048 ||
+        g_refs.off_primaryJoystick < 0 || !fits(g_refs.off_primaryJoystick, sizeof(Vec2)) ||
+        !fits(g_refs.off_primaryJoystickRaw, sizeof(Vec2)) || !fits(g_refs.off_primaryJoystickPress, 1) ||
+        !fits(g_refs.off_sprintTrigger, 1) || !fits(g_refs.off_sprintHeld, 1)) {
+        LOGE("Unsupported InputMove layout. Comfort Teleport disabled.");
+        if (thr) g_il2cpp.thread_detach(thr);
+        return;
+    }
 
     // Install ARM64 inline hooks
     void* p_imu = Il2CppApi::GetMethodPtr(g_refs.mGamePawn_InputMovementUpdate);

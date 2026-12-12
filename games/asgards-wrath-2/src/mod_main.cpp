@@ -12,12 +12,19 @@
 #include "../../../quest-common/arm64_hook.h"
 #include "../../../quest-common/input_gate.h"
 #include "../../../quest-common/teleport_math.h"
+#include "../../../quest-common/live_roundtrip.h"
+#include "movement_policy.h"
 
 namespace {
 
 static constexpr const char* kLogPath   = "/sdcard/Android/data/com.Sanzaru.Wrath2/files/comfort_teleport.log";
+#ifdef COMFORT_TEST
+static constexpr const char* kInboxPath = "inbox.txt";
+static constexpr const char* kResPath = "result.txt";
+#else
 static constexpr const char* kInboxPath = "/sdcard/Android/data/com.Sanzaru.Wrath2/files/comfort_test_inbox.txt";
 static constexpr const char* kResPath   = "/sdcard/Android/data/com.Sanzaru.Wrath2/files/comfort_test_result.txt";
+#endif
 
 static double NowSeconds() {
     struct timespec ts{};
@@ -31,12 +38,14 @@ static void ModLog(int prio, const char* level, const char* fmt, ...) {
     va_start(ap, fmt);
     std::vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
+#ifndef COMFORT_TEST
     __android_log_print(prio, "ComfortWrath2", "%s", buf);
     FILE* f = std::fopen(kLogPath, "a");
     if (f) {
         std::fprintf(f, "[%.2f][%s] %s\n", NowSeconds(), level, buf);
         std::fclose(f);
     }
+#endif
 }
 
 #define LOGI(...) ModLog(ANDROID_LOG_INFO,  "I", __VA_ARGS__)
@@ -76,24 +85,7 @@ struct FSanInputUpdateParams {
     uint32_t BlockFlags1; // +0x10
 };
 
-// Exact 15-value EMoveMode verified from Z_Construct_UEnum_Wrath2_EMoveMode @ 0x1040f748
-enum EMoveMode : uint8_t {
-    MM_Physics        = 0,
-    MM_Navmesh        = 1,
-    MM_Spline         = 2,  // WallRun / rope / zipline
-    MM_Climb          = 3,  // Ladders / sandstone walls / vines
-    MM_Air            = 4,  // Jump / fall
-    MM_Mount          = 5,  // Riding Subira panther / mount
-    MM_Quicksand      = 6,  // Desert quicksand hazard
-    MM_AnimRootMotion = 7,  // Scripted combat finisher / boss grab (BLOCK)
-    MM_Flight         = 8,  // Whip grapple / swing / flight
-    MM_Hover          = 9,
-    MM_BallisticJump  = 10, // Jump pad / bounce jump
-    MM_None           = 11, // Movement disabled (tutorial/cutscene lock -> BLOCK)
-    MM_HillSlide      = 12, // Sand dune sliding
-    MM_SpectralGod    = 13, // Spectral god mode (BLOCK)
-    MM_Custom         = 14, // Custom scripted movement (BLOCK)
-};
+using namespace comfort::wrath2;
 
 static inline Vec3 UeToCanon(const FVector& v) { return {v.X * 0.01f, v.Z * 0.01f, v.Y * 0.01f}; }
 static inline Vec3 UeDirToCanon(const FVector& v) { return {v.X, v.Z, v.Y}; }
@@ -244,14 +236,6 @@ static uint8_t GetMoveMode(void* move_comp) {
     return *(reinterpret_cast<const uint8_t*>(move_comp) + kOff_Move_MoveMode);
 }
 
-static bool IsModeBlocked(uint8_t mm) {
-    return (mm == MM_AnimRootMotion || mm == MM_None || mm == MM_SpectralGod || mm == MM_Custom);
-}
-
-static bool IsModeEscape(uint8_t mm, bool climbing, bool mounted) {
-    return climbing || mounted || mm == MM_Spline || mm == MM_Quicksand ||
-           mm == MM_HillSlide || mm == MM_Flight || mm == MM_Air || mm == MM_Hover || mm == MM_BallisticJump;
-}
 
 // ============================================================================
 // Sleek Zero-Ghosting Stereo VR Renderer (Prefers UWorld::LineBatcher +0x40!)
@@ -273,7 +257,6 @@ struct WrathVisuals {
             auto_flushed = false;
             owns_batch = false;
             visible = false;
-            g_gate.Reset(true);
 
             void** main_slot = reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(world) + kOff_World_LineBatcher);
             void** fg_slot   = reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(world) + kOff_World_FgLineBatch);
@@ -377,7 +360,12 @@ static LandingResult g_last_landing{};
 static void* g_suppress_move_comp = nullptr;
 static void* g_suppress_mount_move_comp = nullptr;
 static int   g_suppressed_count = 0;
-static void* g_selftest_world = nullptr;
+static void* g_input_world = nullptr;
+static void* g_input_pawn = nullptr;
+static void* g_input_mount = nullptr;
+static void* g_input_move_comp = nullptr;
+static Route g_input_route = Route::Blocked;
+static uint8_t g_aim_hand = 0;
 static bool  g_haptic_active = false;
 static uint8_t g_haptic_hand = 0;
 static double g_haptic_stop_at = 0.0;
@@ -450,12 +438,11 @@ static bool Wrath2_SpaceClear(void* ctx_v, Vec3 foot_m, float eye_height_m) {
     return true;
 }
 
-static void* ResolveMountChar(void* move_comp, void* player_char) {
-    if (!move_comp || !g_ue4.IsMounted(move_comp)) return nullptr;
-    void* mmc = g_ue4.GetMountMoveCompIfMounted(move_comp);
-    if (!mmc || mmc == move_comp) return nullptr;
-    void* mc = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(mmc) + kOff_Move_OwnerChar);
-    return (mc && mc != player_char) ? mc : nullptr;
+static void* ResolveMountChar(void* move_comp, void* player_char, void*& mount_move) {
+    mount_move = g_ue4.GetMountMoveCompIfMounted(move_comp);
+    if (!mount_move || mount_move == move_comp) return nullptr;
+    void* actor = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(mount_move) + kOff_Move_OwnerChar);
+    return (actor && actor != player_char) ? actor : nullptr;
 }
 
 static bool EvaluateWrathAim(void* world, void* player_char, void* mount_char,
@@ -479,12 +466,14 @@ static bool EvaluateWrathAim(void* world, void* player_char, void* mount_char,
     Vec3 origin_m = UeToCanon(ctrl_loc);
     Vec3 dir_m    = UeDirToCanon(ctrl_fwd).Normalized();
     Vec3 foot_m   = UeToCanon(foot_ue);
+    if (!origin_m.IsFinite() || !foot_m.IsFinite() || !dir_m.IsFinite() || dir_m.SqrLen() < 0.25f)
+        return false;
 
     UePhysCtx pctx{world, player_char, mount_char};
     PhysicsCallbacks phys{&pctx, Wrath2_Raycast, Wrath2_SpaceClear};
 
     float saved_range = g_solver.max_range;
-    if (mount_char && g_solver.max_range < 20.0f) g_solver.max_range = 20.0f;
+    g_solver.max_range = AimRange(saved_range, mount_char != nullptr);
 
     if (is_free) {
         out_landing = g_solver.AimFree(phys, origin_m, dir_m, foot_m, g_cfg.free_distance_m, g_vis.arc_pts, g_vis.arc_count);
@@ -497,47 +486,36 @@ static bool EvaluateWrathAim(void* world, void* player_char, void* mount_char,
 }
 
 static bool ExecuteWrathTeleport(void* pc, void* player_char, void* move_comp, void* mount_char,
-                                 uint8_t haptic_hand, const LandingResult& landing, double now) {
+                                 uint8_t haptic_hand, const LandingResult& landing, double now, bool feedback = true) {
+    if (!pc || !player_char || !move_comp || !landing.valid || !landing.point.IsFinite()) return false;
     uint8_t mm = GetMoveMode(move_comp);
+    bool mounted = g_ue4.IsMounted(move_comp);
+    void* mount_move = nullptr;
+    void* current_mount = mounted ? ResolveMountChar(move_comp, player_char, mount_move) : nullptr;
+    if (current_mount != mount_char) return false;
+    Route route = ResolveRoute(mm, mm == MM_Climb || g_ue4.IsClimbing(move_comp), mounted, current_mount != nullptr);
+    if (route != g_input_route || route == Route::Blocked) return false;
 
-    if (!mount_char && move_comp) {
-        if (mm == MM_Climb || g_ue4.IsClimbing(move_comp)) {
-            g_ue4.ClimbEnd(player_char);
-            g_ue4.SetMoveMode(move_comp, MM_Navmesh);
-        } else if (mm == MM_Spline) {
-            g_ue4.StopTraversal(move_comp, true);
-            g_ue4.SetMoveMode(move_comp, MM_Navmesh);
-        } else if (mm == MM_Quicksand) {
-            g_ue4.ExitHazard(move_comp);
-            g_ue4.SetMoveMode(move_comp, MM_Navmesh);
-        } else if (mm == MM_Flight) {
-            g_ue4.ClearGrapple(move_comp);
-            g_ue4.SetMoveMode(move_comp, MM_Navmesh);
-        } else if (mm == MM_HillSlide || mm == MM_Air || mm == MM_Hover || mm == MM_BallisticJump) {
-            g_ue4.SetMoveMode(move_comp, MM_Navmesh);
-        }
-    }
-
-    void* target_char = mount_char ? mount_char : player_char;
-
-    FRotator rot{0.0f, 0.0f, 0.0f};
+    // Validate the destination actor before releasing a climb, tether or mount.
+    void* target_char = current_mount ? current_mount : player_char;
     void* root_comp = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(target_char) + kOff_Actor_RootComp);
-    if (root_comp) {
-        FRotator cur = g_ue4.GetComponentRotation(root_comp);
-        rot.Yaw = cur.Yaw;
-    }
-
+    if (!root_comp) return false;
+    FRotator rot{0.0f, g_ue4.GetComponentRotation(root_comp).Yaw, 0.0f};
+    if (!std::isfinite(rot.Yaw)) return false;
     Vec3 dest_m{landing.point.x, landing.point.y + TeleportSolver::kLiftMeters, landing.point.z};
     FAW_CharacterTeleportParams tp{};
     tp.DestLocation = CanonToUe(dest_m);
     tp.DestRotation = rot;
     tp.bIsATest = 0;
-    tp.bNoCheck = 1;
+    // Mounted collision volumes can be much wider than the rider's.
+    tp.bNoCheck = mount_char ? 0 : 1;
     tp.bWithPreTeleportVFX = 0;
     tp.bWithPostTeleportVFX = 0;
 
+    if (!PrepareLanding(g_ue4, route, player_char, move_comp)) return false;
+    if (route != Route::Ground && route != Route::Mount && GetMoveMode(move_comp) != MM_Navmesh) return false;
     bool ok = g_ue4.TeleportToGroundLocation(target_char, tp);
-    PulseHaptic(pc, haptic_hand, 0.35f, 0.055, now);
+    if (ok && feedback) PulseHaptic(pc, haptic_hand, 0.35f, 0.055, now);
     LOGI("Wrath2 Teleported ok=%d target=%s prevMode=%u -> (%.2f, %.2f, %.2f)m [%s]",
          ok ? 1 : 0, mount_char ? "MOUNT" : "PLAYER", static_cast<unsigned>(mm),
          dest_m.x, dest_m.y, dest_m.z, landing.reason);
@@ -599,6 +577,7 @@ static void Hook_AddTraversalInput(void* move_comp, const FVector* world_dir, fl
 // Runs safely on UE4 GameThread and restores exact initial state when done!
 // ============================================================================
 struct EdgeSuiteState {
+    comfort::LiveRoundTrip trip;
     int stage = 0; // 0 = idle
     double next_at = 0.0;
     double last_poll_sec = 0.0;
@@ -610,6 +589,8 @@ struct EdgeSuiteState {
     LandingResult stair_target{};
     int pass_cnt = 0;
     int fail_cnt = 0;
+    int skip_cnt = 0;
+    bool drew = false;
 };
 static EdgeSuiteState g_suite;
 
@@ -634,7 +615,23 @@ static float GetActorYaw(void* actor) {
 
 static void StepEdgeSuite(void* pc, void* world, void* pawn, void* move_comp, void* mount_char,
                           uint8_t aim_hand, bool valid_player, bool menu_open, bool input_blocked,
-                          bool allowed, double now) {
+                          bool allowed, double now, bool idle) {
+    const bool ready = allowed && idle && !g_gate.IsAiming() && g_mode == TeleportMode::Normal &&
+        !mount_char && g_input_route == Route::Ground && GetMoveMode(move_comp) == MM_Navmesh;
+    if (!ready) g_suite.trip.Interrupt(WriteTestResult);
+    if (g_suite.trip.Active()) {
+        void* camera = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(pawn) + kOff_Player_CameraComp);
+        if (!camera) return g_suite.trip.Interrupt(WriteTestResult);
+        const Vec3 foot = UeToCanon(g_ue4.GetFootLocation(pawn));
+        const float height = UeToCanon(g_ue4.GetComponentLocation(camera)).y - foot.y;
+        UePhysCtx ctx{world, pawn, nullptr};
+        const PhysicsCallbacks physics{&ctx, Wrath2_Raycast, Wrath2_SpaceClear};
+        g_suite.trip.Step(comfort::TestClock(), foot, height, g_solver, physics,
+            [&](const LandingResult& lr) {
+                return ExecuteWrathTeleport(pc, pawn, move_comp, nullptr, aim_hand, lr, now, false);
+            }, WriteTestResult);
+        return;
+    }
     // Active stereo draw test window
     if (g_suite.drawtest_until > 0.0 && world && valid_player) {
         if (now < g_suite.drawtest_until) {
@@ -653,16 +650,30 @@ static void StepEdgeSuite(void* pc, void* world, void* pawn, void* move_comp, vo
             lr.is_ledge_or_climb = true;
             lr.reason = "drawtest";
             g_vis.Draw(world, lr, false);
+            g_suite.drew |= g_vis.visible;
         } else {
             g_suite.drawtest_until = 0.0;
             g_vis.Hide();
-            SuiteLog(true, "E12 Sleek 0.90cm Vulkan OpenXR stereo arc + double ring + climb beacon on LineBatcher (auto-flushed=%d)",
+            SuiteLog(g_suite.drew, "E12 draw commands submitted to LineBatcher (auto-flushed=%d)",
                      g_vis.auto_flushed ? 1 : 0);
+            if (g_suite.stage == 5) {
+                char sum[160];
+                std::snprintf(sum, sizeof(sum), "=== EDGESUITE SUMMARY: %d passed, %d failed, %d skipped ===\n",
+                              g_suite.pass_cnt, g_suite.fail_cnt, g_suite.skip_cnt);
+                LOGI("%s", sum);
+                WriteTestResult(sum);
+                g_suite.stage = 0;
+            }
         }
     }
 
     // Multi-stage live edge suite state machine
-    if (g_suite.stage > 0 && valid_player && world && move_comp && now >= g_suite.next_at) {
+    if (g_suite.stage > 0 && g_suite.stage < 5 &&
+        (!allowed || mount_char || GetMoveMode(move_comp) != MM_Navmesh || g_input_route != Route::Ground)) {
+        WriteTestResult("[ABORTED] gameplay interrupted; check position before resuming\n");
+        g_suite.stage = 0;
+    }
+    if (g_suite.stage > 0 && g_suite.stage < 5 && valid_player && world && move_comp && now >= g_suite.next_at) {
         if (g_suite.stage == 1) {
             // E01-E03 + E08-E11 synchronous checks + kick off E04 flat teleport!
             g_suite.saved_mm = GetMoveMode(move_comp);
@@ -696,7 +707,6 @@ static void StepEdgeSuite(void* pc, void* world, void* pawn, void* move_comp, vo
                     ++flat_hits;
                     if (!g_suite.flat_target.valid) g_suite.flat_target = lr;
                 }
-                if (lr.valid && dy > 0.65f && !lr.is_ledge_or_climb) ++bar_false_hops;
                 if (lr.valid && dy > 0.65f && std::strcmp(lr.reason, "ready (stair top)") != 0) ++bar_false_hops;
 
                 // Level/upward aim to locate real in-level stairs or elevated platforms!
@@ -720,16 +730,13 @@ static void StepEdgeSuite(void* pc, void* world, void* pawn, void* move_comp, vo
             SuiteLog(bar_false_hops == 0,
                      "E03 Downward-aim furniture/bar-counter filter: falseCounterHops=%d (must be 0!)", bar_false_hops);
 
-            // E08: Blocked-mode matrix check (MM_AnimRootMotion=7, MM_None=11, MM_SpectralGod=13, MM_Custom=14)
-            bool blk_ok = IsModeBlocked(MM_AnimRootMotion) && IsModeBlocked(MM_None) &&
-                          IsModeBlocked(MM_SpectralGod) && IsModeBlocked(MM_Custom) &&
-                          !IsModeBlocked(MM_Navmesh) && !IsModeBlocked(MM_Climb) && !IsModeBlocked(MM_Quicksand);
-            bool esc_ok = IsModeEscape(MM_Climb, true, false) && IsModeEscape(MM_Spline, false, false) &&
-                          IsModeEscape(MM_Quicksand, false, false) && IsModeEscape(MM_HillSlide, false, false) &&
-                          IsModeEscape(MM_Flight, false, false) && IsModeEscape(MM_Air, false, false) &&
-                          IsModeEscape(MM_Mount, false, true);
-            SuiteLog(blk_ok && esc_ok,
-                     "E08 All-15 EMoveMode policy matrix (blocked={AnimRootMotion,None,SpectralGod,Custom}, escape={Climb,Spline,Quicksand,HillSlide,Flight,Air,Mount})");
+            bool policies = true;
+            for (uint8_t mode = 0; mode <= MM_Custom; ++mode) {
+                Route route = ResolveRoute(mode, mode == MM_Climb, mode == MM_Mount, mode == MM_Mount);
+                const bool expectedBlock = mode == 7 || mode == 11 || mode == 13 || mode == 14;
+                policies &= (route == Route::Blocked) == expectedBlock;
+            }
+            SuiteLog(policies, "E08 policy check for all 15 movement modes");
 
             // E09: Live Hook_AddTraversalInput zero-drift suppression test
             int before_sup = g_suppressed_count;
@@ -756,22 +763,21 @@ static void StepEdgeSuite(void* pc, void* world, void* pawn, void* move_comp, vo
             bool c3 = tg.ProcessModeButton(true, 12.2, tm) && tm == TeleportMode::Normal;
             SuiteLog(c1 && c2 && c3, "E11 L3 double-click mode cycle Normal->Free->Smooth->Normal");
 
-            // Trigger E10 SnapTurn anti-tamper (corrupt to 0 -> verified on stage 2!)
-            *(reinterpret_cast<uint8_t*>(pc) + kOff_PC_SnapTurnEnabled) = 0;
-            *reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(pc) + kOff_PC_SnapTurnAngle) = 0.0f;
+            // Observe snap turn without corrupting the player's selected angle.
 
             // Launch E04: Live flat-ground teleport!
             if (g_suite.flat_target.valid) {
-                ExecuteWrathTeleport(pc, pawn, move_comp, mount_char, aim_hand, g_suite.flat_target, now);
+                if (!ExecuteWrathTeleport(pc, pawn, move_comp, mount_char, aim_hand, g_suite.flat_target, now))
+                    SuiteLog(false, "E04 outbound teleport rejected");
             }
             g_suite.stage = 2;
             g_suite.next_at = now + 0.25; // Let ~18 real UE4 physics/render frames run!
         } else if (g_suite.stage == 2) {
-            // Verify E10 SnapTurn lock recovered on next frame!
+            // Verify E10 SnapTurn remains active.
             uint8_t se = *(reinterpret_cast<uint8_t*>(pc) + kOff_PC_SnapTurnEnabled);
             float sa = *reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(pc) + kOff_PC_SnapTurnAngle);
             SuiteLog(se == 1 && sa >= 15.0f && sa <= 90.0f,
-                     "E10 Instant SnapTurn anti-tamper lock: restored SnapTurnEnabled=%u Angle=%.1fdeg",
+                     "E10 SnapTurnEnabled=%u Angle=%.1fdeg",
                      static_cast<unsigned>(se), sa);
 
             // Verify E04 Flat-ground live teleport + Yaw preservation after 18 frames!
@@ -787,7 +793,8 @@ static void StepEdgeSuite(void* pc, void* world, void* pawn, void* move_comp, vo
 
             // Launch E05: Live elevated/staircase one-shot teleport!
             if (g_suite.stair_target.valid) {
-                ExecuteWrathTeleport(pc, pawn, move_comp, mount_char, aim_hand, g_suite.stair_target, now);
+                if (!ExecuteWrathTeleport(pc, pawn, move_comp, mount_char, aim_hand, g_suite.stair_target, now))
+                    SuiteLog(false, "E05 stair teleport rejected");
             }
             g_suite.stage = 3;
             g_suite.next_at = now + 0.25;
@@ -801,30 +808,26 @@ static void StepEdgeSuite(void* pc, void* world, void* pawn, void* move_comp, vo
                          "E05 Live 1-shot staircase/elevated teleport (18 frames): rise=+%.2fm errTarget=%.2fm [%s]",
                          rise, err_s, g_suite.stair_target.reason);
             } else {
-                SuiteLog(true, "E05 Live elevated target: no elevated surface in immediate view (geometry validated in 38/38 HW suite)");
+                ++g_suite.skip_cnt;
+                WriteTestResult("[SKIPPED] E05 no elevated target in view\n");
             }
 
-            // Launch E06 & E07: Live traversal mode escape tests (Climb, Spline, Quicksand, HillSlide, Flight, Air)!
-            const uint8_t test_modes[6] = {MM_Climb, MM_Spline, MM_Quicksand, MM_HillSlide, MM_Flight, MM_Air};
-            int ok_escapes = 0;
+            // Changing a mode byte cannot recreate a tether, mount or climb.
+            // Check dispatch without forcing the player into a fake traversal.
+            SuiteLog(ResolveRoute(MM_Climb, true, false, false) == Route::Climb &&
+                     ResolveRoute(MM_Spline, false, false, false) == Route::Spline &&
+                     ResolveRoute(MM_Quicksand, false, false, false) == Route::Hazard,
+                     "E06 policy only: climb, spline and hazard");
+            SuiteLog(ResolveRoute(MM_Flight, false, false, false) == Route::Flight &&
+                     ResolveRoute(MM_Flight, false, true, true) == Route::Mount &&
+                     ResolveRoute(MM_Mount, false, true, false) == Route::Blocked,
+                     "E07 policy only: flight, mounted flight and missing mount");
             LandingResult back{};
             back.valid = true;
             back.point = g_suite.origin_foot;
-            back.reason = "escape test";
-            for (uint8_t m : test_modes) {
-                g_ue4.SetMoveMode(move_comp, m);
-                ExecuteWrathTeleport(pc, pawn, move_comp, mount_char, aim_hand, back, now);
-                uint8_t after_m = GetMoveMode(move_comp);
-                // Note: if tutorial SanBooleanLock locked SetMoveMode, after_m stays saved_mm; otherwise exits cleanly to MM_Navmesh(1)!
-                if (after_m == MM_Navmesh || after_m == g_suite.saved_mm) ++ok_escapes;
-            }
-            SuiteLog(ok_escapes == 6,
-                     "E06+E07 Live traversal mode escapes (Climb/Spline/Quicksand/HillSlide/Flight/Air -> Navmesh): %d/6 clean, zero crash",
-                     ok_escapes);
-
-            // Final restore to exact original spot + original moveMode!
-            g_ue4.SetMoveMode(move_comp, g_suite.saved_mm);
-            ExecuteWrathTeleport(pc, pawn, move_comp, mount_char, aim_hand, back, now);
+            back.reason = "return to origin";
+            if (!ExecuteWrathTeleport(pc, pawn, move_comp, mount_char, aim_hand, back, now))
+                SuiteLog(false, "Return to origin rejected");
             g_suite.stage = 4;
             g_suite.next_at = now + 0.15;
         } else if (g_suite.stage == 4) {
@@ -836,17 +839,13 @@ static void StepEdgeSuite(void* pc, void* world, void* pawn, void* move_comp, vo
 
             // Start 2.5s sleek stereo drawtest for visual screencap confirmation!
             g_suite.drawtest_until = now + 2.5;
-            char sum[192];
-            std::snprintf(sum, sizeof(sum), "=== EDGESUITE SUMMARY: %d passed, %d failed (awaiting E12 drawtest) ===\n",
-                          g_suite.pass_cnt, g_suite.fail_cnt);
-            LOGI("%s", sum);
-            WriteTestResult(sum);
-            g_suite.stage = 0;
+            g_suite.drew = false;
+            g_suite.stage = 5;
         }
     }
 
     // Poll app-owned inbox file at 4 Hz (zero FUSE EACCES!)
-    if (now - g_suite.last_poll_sec < 0.25) return;
+    if (g_suite.stage || g_suite.drawtest_until > 0.0 || now - g_suite.last_poll_sec < 0.25) return;
     g_suite.last_poll_sec = now;
 
     struct stat st{};
@@ -869,10 +868,20 @@ static void StepEdgeSuite(void* pc, void* world, void* pawn, void* move_comp, vo
 
     LOGI("Executing live test command: '%s'", cmd);
     WriteTestResult("", false);
+    if (std::strncmp(cmd, "roundtrip-", 10) == 0) {
+        g_suite.trip.Start(cmd, ready, comfort::TestClock(), WriteTestResult);
+        return;
+    }
+    g_suite.trip.Interrupt(WriteTestResult);
 
     if (std::strcmp(cmd, "edgesuite") == 0 || std::strcmp(cmd, "all") == 0) {
+        if (!allowed || mount_char || GetMoveMode(move_comp) != MM_Navmesh || !g_cfg.force_snap_turn) {
+            WriteTestResult("[SKIPPED] need active on-foot gameplay with snap turn enabled\n");
+            return;
+        }
         g_suite.pass_cnt = 0;
         g_suite.fail_cnt = 0;
+        g_suite.skip_cnt = 0;
         g_suite.stage = 1;
         g_suite.next_at = now;
     } else if (std::strcmp(cmd, "status") == 0) {
@@ -882,24 +891,33 @@ static void StepEdgeSuite(void* pc, void* world, void* pawn, void* move_comp, vo
         Vec3 foot_m = valid_player ? UeToCanon(g_ue4.GetFootLocation(pawn)) : Vec3{};
         char buf[384];
         std::snprintf(buf, sizeof(buf),
-            "[STATUS] validPlayer=%d moveMode=%u mortal=%d dead=%d inter=%d mounted=%d menu=%d blocked=%d canMove=%d allowed=%d snap=%u(%.0fdeg) foot=(%.2f,%.2f,%.2f)\n",
+            "[STATUS] validPlayer=%d moveMode=%u mortal=%d dead=%d inter=%d mounted=%d mountReady=%d menu=%d blocked=%d canMove=%d allowed=%d snap=%u(%.0fdeg) foot=(%.2f,%.2f,%.2f) rt=%lld\n",
             valid_player ? 1 : 0, static_cast<unsigned>(mm),
             valid_player ? (g_ue4.IsMortalScaleCharacter(pawn) ? 1 : 0) : 0,
             valid_player ? (g_ue4.IsDead(pawn) ? 1 : 0) : 0,
             valid_player ? (g_ue4.IsInteracting(pawn) ? 1 : 0) : 0,
-            move_comp ? (g_ue4.IsMounted(move_comp) ? 1 : 0) : 0,
+            move_comp ? (g_ue4.IsMounted(move_comp) ? 1 : 0) : 0, mount_char ? 1 : 0,
             menu_open ? 1 : 0, input_blocked ? 1 : 0, g_ue4.PC_CanMove(pc) ? 1 : 0, allowed ? 1 : 0,
-            static_cast<unsigned>(snap_en), snap_ang, foot_m.x, foot_m.y, foot_m.z);
+            static_cast<unsigned>(snap_en), snap_ang, foot_m.x, foot_m.y, foot_m.z,
+            g_suite.trip.Issue(ready && foot_m.IsFinite(), comfort::TestClock()));
         LOGI("%s", buf);
         WriteTestResult(buf);
     } else if (std::strcmp(cmd, "drawtest") == 0) {
+        g_suite.drew = false;
         g_suite.drawtest_until = now + 2.5;
         WriteTestResult("[DRAWTEST] started 2.5s sleek stereo draw...\n");
     }
 }
 
 static void Hook_HandleInput(void* pc, FSanInputUpdateParams* params) {
+    static bool reported = false;
+    if (!reported) {
+        reported = true;
+        LOGI("Input callback entered: pc=%d input=%d", !!pc, params && params->InputComp);
+    }
     if (!pc || !params || !params->InputComp || !g_orig_HandleInput) {
+        g_suite.trip.Interrupt(WriteTestResult);
+        g_gate.Reset();
         if (g_orig_HandleInput) g_orig_HandleInput(pc, params);
         return;
     }
@@ -915,7 +933,7 @@ static void Hook_HandleInput(void* pc, FSanInputUpdateParams* params) {
         uint8_t* snap_en = reinterpret_cast<uint8_t*>(pc) + kOff_PC_SnapTurnEnabled;
         if (*snap_en == 0) *snap_en = 1;
         float* snap_ang = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(pc) + kOff_PC_SnapTurnAngle);
-        if (*snap_ang < 15.0f || *snap_ang > 90.0f) *snap_ang = g_cfg.snap_turn_angle;
+        if (!std::isfinite(*snap_ang) || *snap_ang < 15.0f || *snap_ang > 90.0f) *snap_ang = g_cfg.snap_turn_angle;
     }
 
     void* pawn = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(pc) + kOff_PC_Pawn);
@@ -938,53 +956,74 @@ static void Hook_HandleInput(void* pc, FSanInputUpdateParams* params) {
     uint8_t mm         = GetMoveMode(move_comp);
 
     bool climbing  = (mm == MM_Climb) || (move_comp && g_ue4.IsClimbing(move_comp));
-    void* mount_char = ResolveMountChar(move_comp, pawn);
-    void* mount_mc   = (mount_char && move_comp) ? g_ue4.GetMountMoveCompIfMounted(move_comp) : nullptr;
-    bool blocked_mm  = IsModeBlocked(mm);
-    bool escape_mm   = IsModeEscape(mm, climbing, mount_char != nullptr);
-    bool can_move    = valid_player && mortal_scale && !dead && !interacting && !blocked_mm &&
-                       (g_ue4.PC_CanMove(pc) || escape_mm);
+    bool mounted = move_comp && g_ue4.IsMounted(move_comp);
+    void* mount_mc = nullptr;
+    void* mount_char = mounted ? ResolveMountChar(move_comp, pawn, mount_mc) : nullptr;
+    Route route = ResolveRoute(mm, climbing, mounted, mount_char != nullptr);
+    const bool gameplay = world && move_comp && CanAim(route, g_ue4.PC_CanMove(pc),
+        mortal_scale, dead, interacting, menu_open, input_blocked);
 
     float stick_x = g_ue4.GetAxisValue(params->InputComp, axis_x);
     float stick_y = g_ue4.GetAxisValue(params->InputComp, axis_y);
     bool l3_click = g_ue4.IsPressed(params->InputComp, btn_l3);
 
-    if (!menu_open && !input_blocked && valid_player && mortal_scale && !dead) {
-        if (g_gate.ProcessModeButton(l3_click, now, g_mode)) {
-            g_vis.Hide();
-            float amp = (g_mode == TeleportMode::Normal) ? 0.30f : (g_mode == TeleportMode::Free ? 0.60f : 0.90f);
-            PulseHaptic(pc, aim_hand, amp, 0.12, now);
-            LOGI("Wrath2 mode switched -> %d (0=Normal, 1=Free, 2=Smooth)", static_cast<int>(g_mode));
-        }
+    // Reset before sampling, never from Draw(): creating the first arc used to
+    // cancel the very gesture that requested it. Discard stale UWorld pointers.
+    if (world != g_input_world || pawn != g_input_pawn || aim_hand != g_aim_hand ||
+        mount_char != g_input_mount || move_comp != g_input_move_comp || route != g_input_route) {
+        g_gate.Reset();
+        if (world != g_input_world) g_vis = {};
+        else g_vis.Hide();
+        if (g_suite.stage || g_suite.drawtest_until > 0.0)
+            WriteTestResult("[ABORTED] world, character, movement, mount or hand changed\n");
+        g_suite.trip.Interrupt(WriteTestResult);
+        g_suite = {};
+        if (world && world != g_input_world) RunWrathSelfTest(pc, world, pawn, move_comp);
+        g_input_world = world;
+        g_input_pawn = pawn;
+        g_input_mount = mount_char;
+        g_input_move_comp = move_comp;
+        g_input_route = route;
+        g_aim_hand = aim_hand;
     }
 
-    bool allowed = (g_mode != TeleportMode::Smooth) && valid_player && world && !menu_open && !input_blocked && can_move;
-    bool is_free = (g_mode == TeleportMode::Free);
-
-    if (valid_player && world && world != g_selftest_world) {
-        g_selftest_world = world;
-        RunWrathSelfTest(pc, world, pawn, move_comp);
+    if (g_gate.ProcessModeButton(l3_click, now, g_mode, gameplay)) {
+        g_vis.Hide();
+        float amp = (g_mode == TeleportMode::Normal) ? 0.30f : (g_mode == TeleportMode::Free ? 0.60f : 0.90f);
+        PulseHaptic(pc, aim_hand, amp, 0.12, now);
+        LOGI("Wrath2 mode switched -> %d (0=Normal, 1=Free, 2=Smooth)", static_cast<int>(g_mode));
     }
+    const bool allowed = gameplay && g_mode != TeleportMode::Smooth;
+    const bool is_free = g_mode == TeleportMode::Free;
+    const bool mount_transition = (mm == MM_Mount || mounted) && !mount_char &&
+        world && mortal_scale && !dead && !interacting && !menu_open && !input_blocked && !IsModeBlocked(mm);
+    const bool suppress = g_gate.SuppressWalking(g_mode, gameplay || mount_transition, stick_x, stick_y);
 
     StepEdgeSuite(pc, world, pawn, move_comp, mount_char, aim_hand,
-                  valid_player, menu_open, input_blocked, allowed, now);
+                  valid_player, menu_open, input_blocked, allowed, now,
+                  !l3_click && stick_x * stick_x + stick_y * stick_y <= 0.04f);
 
     StickAction act = g_gate.Step(stick_x, stick_y, now, allowed);
     if (act == StickAction::Begin || act == StickAction::Aim) {
         if (EvaluateWrathAim(world, pawn, mount_char, aim_hand, is_free, climbing, g_last_landing)) {
             g_vis.Draw(world, g_last_landing, is_free);
+        } else {
+            g_gate.Reset();
+            g_vis.Hide();
         }
     } else if (act == StickAction::Release) {
-        if (EvaluateWrathAim(world, pawn, mount_char, aim_hand, is_free, climbing, g_last_landing) && g_last_landing.valid) {
-            ExecuteWrathTeleport(pc, pawn, move_comp, mount_char, aim_hand, g_last_landing, now);
+        LandingResult checked{};
+        if (g_vis.visible && EvaluateWrathAim(world, pawn, mount_char, aim_hand, is_free, climbing, checked) &&
+            checked.MatchesPreview(g_last_landing)) {
+            ExecuteWrathTeleport(pc, pawn, move_comp, mount_char, aim_hand, checked, now);
         }
         g_vis.Hide();
     } else if (act == StickAction::Cancel || (!allowed && g_suite.drawtest_until <= 0.0)) {
         g_vis.Hide();
     }
 
-    g_suppress_move_comp = allowed ? move_comp : nullptr;
-    g_suppress_mount_move_comp = (allowed && mount_mc && mount_mc != move_comp) ? mount_mc : nullptr;
+    g_suppress_move_comp = suppress ? move_comp : nullptr;
+    g_suppress_mount_move_comp = (suppress && mount_mc && mount_mc != move_comp) ? mount_mc : nullptr;
     g_orig_HandleInput(pc, params);
     g_suppress_move_comp = nullptr;
     g_suppress_mount_move_comp = nullptr;
@@ -1021,8 +1060,9 @@ extern "C" __attribute__((visibility("default"))) void ComfortWrath2_Init() {
         return;
     }
 
-    bool h1 = comfort::Arm64Hook::Install(g_ue4.pHandleInput, (void*)&Hook_HandleInput, (void**)&g_orig_HandleInput);
+    // Never enable teleport if the same stick would still drive native walking.
     bool h2 = comfort::Arm64Hook::Install(g_ue4.pAddTraversalInput, (void*)&Hook_AddTraversalInput, (void**)&g_orig_AddTraversalInput);
+    bool h1 = h2 && comfort::Arm64Hook::Install(g_ue4.pHandleInput, (void*)&Hook_HandleInput, (void**)&g_orig_HandleInput);
     LOGI("Wrath2 hooks installed: HandleInput=%d (%p) AddTraversalInput=%d (%p)",
          h1, g_ue4.pHandleInput, h2, g_ue4.pAddTraversalInput);
 }

@@ -86,19 +86,24 @@ public:
     void Reset(bool require_neutral = true) {
         aiming_ = false;
         require_neutral_ = require_neutral;
+        last_click_sec_ = -10.0;
     }
 
     bool IsAiming() const { return aiming_; }
 
     // Returns true if mode cycled on L3 double-click.
-    bool ProcessModeButton(bool pressed_now, double now_sec, TeleportMode& mode) {
+    bool ProcessModeButton(bool pressed_now, double now_sec, TeleportMode& mode, bool enabled = true) {
         bool edge = pressed_now && !prev_btn_;
         prev_btn_ = pressed_now;
-        if (!edge) return false;
-        if (now_sec - last_click_sec_ <= kDoubleClickWindowSec) {
+        if (!enabled || !std::isfinite(now_sec)) {
             last_click_sec_ = -10.0;
+            return false;
+        }
+        if (!edge) return false;
+        if (now_sec >= last_click_sec_ && now_sec - last_click_sec_ <= kDoubleClickWindowSec) {
             int next = (static_cast<int>(mode) + 1) % 3;
             mode = static_cast<TeleportMode>(next);
+            wait_smooth_neutral_ = (mode == TeleportMode::Smooth);
             Reset(true);
             return true;
         }
@@ -106,11 +111,20 @@ public:
         return false;
     }
 
-    StickAction Step(float stick_x, float stick_y, double now_sec, bool allowed) {
-        const float mag = std::sqrt(stick_x * stick_x + stick_y * stick_y);
-        const bool neutral = (mag <= kNeutralRadius);
+    // An L3 double click while pushing forward must not start a smooth walk.
+    // Keep menu and scripted movement inputs available to the game.
+    bool SuppressWalking(TeleportMode mode, bool gameplay, float x, float y) {
+        if (!gameplay) return false;
+        if (mode != TeleportMode::Smooth) return true;
+        if (Neutral(x, y)) wait_smooth_neutral_ = false;
+        return wait_smooth_neutral_;
+    }
 
-        if (!allowed) {
+    StickAction Step(float stick_x, float stick_y, double now_sec, bool allowed) {
+        const bool neutral = Neutral(stick_x, stick_y);
+
+        if (!allowed || !std::isfinite(stick_x) || !std::isfinite(stick_y) || !std::isfinite(now_sec) ||
+            (aiming_ && (now_sec < last_sample_sec_ || now_sec - last_sample_sec_ > 0.5))) {
             if (aiming_) {
                 aiming_ = false;
                 require_neutral_ = true;
@@ -120,6 +134,7 @@ public:
             return StickAction::Idle;
         }
 
+        last_sample_sec_ = now_sec;
         if (require_neutral_) {
             if (neutral) {
                 require_neutral_ = false;
@@ -157,9 +172,14 @@ public:
     }
 
 private:
+    static bool Neutral(float x, float y) {
+        return x * x + y * y <= kNeutralRadius * kNeutralRadius;
+    }
     bool aiming_ = false;
-    bool require_neutral_ = false;
+    bool require_neutral_ = true;
+    bool wait_smooth_neutral_ = false;
     double aim_start_sec_ = 0.0;
+    double last_sample_sec_ = 0.0;
     double next_allowed_sec_ = 0.0;
     bool prev_btn_ = false;
     double last_click_sec_ = -10.0;

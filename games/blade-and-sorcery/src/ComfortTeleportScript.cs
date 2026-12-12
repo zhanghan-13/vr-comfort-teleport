@@ -29,8 +29,16 @@ namespace ComfortTeleport
         public override void ScriptLoaded(ModManager.ModData modData)
         {
             base.ScriptLoaded(modData);
-            selfTestRequested = Array.Exists(Environment.GetCommandLineArgs(), a => a == "-comfortteleport-selftest");
+            string[] args = Environment.GetCommandLineArgs();
+            selfTestRequested = Array.Exists(args, a => a == "-comfortteleport-selftest") &&
+                HasArgument(args, "-level", "Arena") && HasArgument(args, "-gamemode", "Sandbox");
             Debug.Log("[ComfortTeleport] 0.3.0 loaded: native Mod Options + movement modes + swimming. Left stick FORWARD = aim; CENTER = teleport; BACK = cancel.");
+        }
+
+        private static bool HasArgument(string[] args, string key, string expected)
+        {
+            int i = Array.FindIndex(args, a => string.Equals(a, key, StringComparison.OrdinalIgnoreCase));
+            return i >= 0 && i + 1 < args.Length && string.Equals(args[i + 1], expected, StringComparison.OrdinalIgnoreCase);
         }
 
         public override void ScriptUpdate()
@@ -73,14 +81,16 @@ namespace ComfortTeleport
                     UpdateAim();
                 else if (action == StickAction.Release)
                 {
-                    // Never use a cached green target: re-evaluate moving enemies/doors on release.
+                    Landing preview = landing;
                     UpdateAim();
-                    if (landing.Valid) Teleport();
-                    else Debug.Log("[ComfortTeleport] Rejected: " + landing.Reason);
+                    if (landing.MatchesPreview(preview)) Teleport();
+                    else Debug.Log("[ComfortTeleport] Rejected: " + (landing.Valid ? "target changed" : landing.Reason));
                     Hide();
                 }
                 else if (action == StickAction.Cancel || !allowed) Hide();
         }
+
+        internal Landing Preview => landing;
 
         internal Landing DiagnosticAim(Vector3 origin, Vector3 direction)
         {

@@ -8,6 +8,10 @@ namespace ComfortTeleport
         public bool Valid;
         public Vector3 Point;
         public string Reason;
+
+        // Allow small hand movement, but reject an unseen floor or a suddenly unblocked long ray.
+        public bool MatchesPreview(Landing preview) =>
+            Valid && preview.Valid && (Point - preview.Point).sqrMagnitude <= 0.5f * 0.5f;
     }
 
     public sealed class TeleportGeometry
@@ -141,13 +145,21 @@ namespace ComfortTeleport
             Vector3 forward = new Vector3(direction.x, 0, direction.z).normalized;
             if (forward.sqrMagnitude < 0.5f) return false;
             float ceiling = Mathf.Min(foot.y + MaxRise, face.point.y + 3.5f);
-            if (ceiling <= face.point.y) return false;
+            // A top-down probe starting above an indoor ceiling would select the roof.
+            // Limit it to the open shaft on the player's side of the ledge.
+            Vector3 shaft = face.point + face.normal * 0.1f;
+            float probeTop = ceiling + 0.15f;
+            if (ceiling <= face.point.y || probeTop <= shaft.y) return false;
+            RaycastHit overhead; bool shaftOverflow;
+            if (Ray(shaft, Vector3.up, probeTop - shaft.y, false, out overhead, out shaftOverflow))
+                probeTop = overhead.point.y - 0.02f;
+            if (shaftOverflow || probeTop <= face.point.y) return false;
             foreach (float depth in LedgeDepths)
             {
                 Vector3 probe = face.point + forward * depth;
-                probe.y = ceiling + 0.15f;
+                probe.y = probeTop;
                 RaycastHit top; bool overflow;
-                if (!Ray(probe, Vector3.down, ceiling - face.point.y + 0.15f, false, out top, out overflow) ||
+                if (!Ray(probe, Vector3.down, probeTop - face.point.y, false, out top, out overflow) ||
                     overflow || !StableFloor(top) || top.point.y < face.point.y + 0.04f) continue;
                 Landing candidate = ResolveLanding(top.point, direction, foot, head, radius, height);
                 if (!candidate.Valid) continue;

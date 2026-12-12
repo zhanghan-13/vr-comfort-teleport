@@ -78,6 +78,14 @@ namespace ComfortTeleport
                     "aim at vertical platform face resolves upward to its top");
                 check(aimed.Valid && Vector3.Distance(points[count - 1], aimed.Point) < 0.001f,
                     "ledge assistance displays actual upper landing");
+                GameObject roof = Box(root, "IndoorCeiling", new Vector3(0, 3f, 3), new Vector3(6, 0.2f, 8)); sync();
+                aimed = geometry.Aim(new Vector3(0, 1.2f, 0.2f), Vector3.forward, foot, head, 0.3f, 1.85f, points, out count);
+                check(!aimed.Valid, "ledge assist cannot jump through a low ceiling onto the roof");
+                roof.transform.position = new Vector3(0, 4.1f, 3); sync();
+                aimed = geometry.Aim(new Vector3(0, 1.2f, 0.2f), Vector3.forward, foot, head, 0.3f, 1.85f, points, out count);
+                check(aimed.Valid && Mathf.Abs(aimed.Point.y - 2f) < 0.02f,
+                    "ledge assist finds the platform below a ceiling with enough headroom");
+                UnityEngine.Object.DestroyImmediate(roof); sync();
                 aimed = geometry.Aim(new Vector3(0, 1.9f, 2.99f), Vector3.forward, foot, head, 0.3f, 1.85f, points, out count);
                 check(aimed.Valid && Mathf.Abs(aimed.Point.y - 2f) < 0.02f,
                     "hand touching ledge can aim up onto it");
@@ -140,7 +148,16 @@ namespace ComfortTeleport
                 check(aimed.Valid && Mathf.Abs(aimed.Point.z - 3.9f) < 0.01f &&
                     Vector3.Distance(points[count - 1], aimed.Point) < 0.001f,
                     "free mode accepts vertical wall hit without floor or head clearance");
+                Landing preview = aimed;
                 UnityEngine.Object.DestroyImmediate(obstacle); sync();
+                aimed = geometry.AimFree(new Vector3(0, 1.2f, 0.2f), Vector3.forward, foot, 20, points, out count);
+                check(aimed.Valid && !aimed.MatchesPreview(preview),
+                    "a disappearing wall cannot turn a 4m preview into a 20m teleport");
+                preview = aimed;
+                preview.Point += Vector3.right * 0.1f;
+                check(aimed.MatchesPreview(preview), "minor hand motion on release is accepted");
+                preview.Valid = false;
+                check(!aimed.MatchesPreview(preview) && !preview.MatchesPreview(aimed), "red preview or blocked release cancels");
                 aimed = geometry.AimFree(new Vector3(0, 1.2f, 0.2f), new Vector3(float.NaN, 0, 0), foot, 20, points, out count);
                 check(!aimed.Valid, "free mode still rejects invalid tracking data");
 
